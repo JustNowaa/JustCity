@@ -10860,6 +10860,8 @@ impl Host {
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
+                // Every send through this queue runs the pre-send work first, the split ones too (#190).
+                before_send(&self.queue);
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
                 from = to;
             }

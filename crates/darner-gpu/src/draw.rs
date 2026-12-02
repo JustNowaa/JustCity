@@ -7418,7 +7418,13 @@ impl State {
                             && (w.records == 1 || step == u64::from(w.step));
                         if walks {
                             let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
-                            (step as u32, (if w.records == 1 { 16 } else { w.records * 2 }).min(fit).max(1))
+                            // No whole record left before the arguments end: a window of one
+                            // would read past them (#190), so the plain stride is kept.
+                            if fit > 0 {
+                                (step as u32, (if w.records == 1 { 16 } else { w.records * 2 }).min(fit))
+                            } else {
+                                (stride, max)
+                            }
                         } else {
                             (stride, max)
                         }
