@@ -7,7 +7,9 @@
 //! the line is gone. A line is a shader hash (16 hex digits), a program's
 //! name as the title's containers give it (`CS_InterpolateStrands`), the
 //! beginning of names followed by `*` (`CS_PedStandardSkinning*`), or the
-//! end of names after `*` (`*_ParaboloidShadows`). `#` begins a comment. One
+//! end of names after `*` (`*_ParaboloidShadows`), or a part of names between
+//! two (`*Shadow*`). `#` begins a comment. Every 5 s `<file>.inventory` is
+//! written: each program drawn or dispatched since, with its calls a frame. One
 //! session of the game then measures the card's time with and without each
 //! pass, in the same scene (the card meter's lines follow a second later).
 //!
@@ -34,9 +36,46 @@ pub(crate) fn pass(kind: usize) {
     PASSES[kind].fetch_add(1, Relaxed);
 }
 
-/// By pipeline (its address): the change it was looked at in, and whether it
-/// is left out.
-static SEEN: RwLock<Option<HashMap<usize, (u64, bool)>>> = RwLock::new(None);
+/// What is kept of a pipeline: its programs' names, the change of the list
+/// it was looked at in and whether it is left out, and its draws and
+/// dispatches since the last inventory.
+struct Seen {
+    name: String,
+    hashes: String,
+    change: AtomicU64,
+    out: std::sync::atomic::AtomicBool,
+    calls: AtomicU64,
+}
+
+/// By pipeline (its address).
+static SEEN: RwLock<Option<HashMap<usize, Seen>>> = RwLock::new(None);
+
+/// The inventory: every program drawn or dispatched since the last one, with
+/// its calls per frame, the most first, into `<file>.inventory`.
+fn inventory(path: &std::path::Path, frames: f64) {
+    let mut rows: Vec<(u64, String, String)> = Vec::new();
+    if let Some(map) = SEEN.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        // Pipelines of the same programs (other state) are one row.
+        let mut by_name: HashMap<&str, (u64, &str)> = HashMap::new();
+        for seen in map.values() {
+            let calls = seen.calls.swap(0, Relaxed);
+            if calls > 0 {
+                let row = by_name.entry(seen.name.as_str()).or_insert((0, seen.hashes.as_str()));
+                row.0 += calls;
+            }
+        }
+        rows = by_name.into_iter().map(|(name, (calls, hashes))| (calls, name.to_owned(), hashes.to_owned())).collect();
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut text = String::new();
+    for (calls, name, hashes) in rows {
+        text.push_str(&format!("{:.1}	{name}	{hashes}
+", calls as f64 / frames));
+    }
+    let mut out = path.as_os_str().to_owned();
+    out.push(".inventory");
+    let _ = std::fs::write(out, text);
+}
 
 fn read(path: &std::path::Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
@@ -68,6 +107,7 @@ pub(crate) fn on() -> bool {
                         p(2),
                         DROPPED.swap(0, Relaxed) as f64 / n
                     );
+                    inventory(&path, n);
                     said = std::time::Instant::now();
                     frames = now;
                 }
@@ -90,7 +130,9 @@ fn matches(line: &str, hash: &str, name: Option<&str>) -> bool {
         return line.eq_ignore_ascii_case(hash);
     }
     let Some(name) = name else { return false };
-    if let Some(head) = line.strip_suffix('*') {
+    if let Some(part) = line.strip_prefix('*').and_then(|l| l.strip_suffix('*')) {
+        name.contains(part)
+    } else if let Some(head) = line.strip_suffix('*') {
         name.starts_with(head)
     } else if let Some(tail) = line.strip_prefix('*') {
         name.ends_with(tail)
@@ -99,32 +141,50 @@ fn matches(line: &str, hash: &str, name: Option<&str>) -> bool {
     }
 }
 
-/// Whether the draws and dispatches of `p` are dropped now.
+/// Whether the draws and dispatches of `p` are dropped now. Called once for
+/// each draw and dispatch of the title: counted for the inventory.
 pub(crate) fn out(p: &HostPipeline) -> bool {
     if !on() {
         return false;
     }
     let change = CHANGES.load(Relaxed);
     let key = std::ptr::from_ref(p) as usize;
-    if let Some(&(at, out)) = SEEN.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key))
-        && at == change
-    {
+    let lines = |seen: &Seen| {
+        let lines = LINES.read().unwrap_or_else(|e| e.into_inner());
+        let out = !lines.is_empty()
+            && p.stages.iter().any(|s| {
+                let name = crate::cardmeter::program_name(&s.shader.container);
+                lines.iter().any(|l| matches(l, &s.shader.hash, name.as_deref()))
+            });
+        seen.out.store(out, Relaxed);
+        seen.change.store(change, Relaxed);
+        out
+    };
+    let known = |seen: &Seen| {
+        seen.calls.fetch_add(1, Relaxed);
+        let out = if seen.change.load(Relaxed) == change { seen.out.load(Relaxed) } else { lines(seen) };
         if out {
             DROPPED.fetch_add(1, Relaxed);
         }
-        return out;
+        out
+    };
+    if let Some(seen) = SEEN.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return known(seen);
     }
-    let lines = LINES.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let out = !lines.is_empty()
-        && p.stages.iter().any(|s| {
-            let name = crate::cardmeter::program_name(&s.shader.container);
-            lines.iter().any(|l| matches(l, &s.shader.hash, name.as_deref()))
-        });
-    SEEN.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, (change, out));
-    if out {
-        DROPPED.fetch_add(1, Relaxed);
-    }
-    out
+    let names: Vec<String> = p
+        .stages
+        .iter()
+        .map(|s| crate::cardmeter::program_name(&s.shader.container).unwrap_or_else(|| "?".to_owned()))
+        .collect();
+    let seen = Seen {
+        name: format!("{} {}", if p.compute { "compute" } else if p.mesh { "mesh" } else { "draw" }, names.join(" + ")),
+        hashes: p.name.clone(),
+        change: AtomicU64::new(u64::MAX),
+        out: std::sync::atomic::AtomicBool::new(false),
+        calls: AtomicU64::new(0),
+    };
+    let mut map = SEEN.write().unwrap_or_else(|e| e.into_inner());
+    known(map.get_or_insert_with(HashMap::new).entry(key).or_insert(seen))
 }
 
 #[cfg(test)]
@@ -140,6 +200,8 @@ mod tests {
         assert!(!matches("CS_Interpolate", "0", Some("CS_InterpolateStrands")));
         assert!(matches("CS_Interpolate*", "0", Some("CS_InterpolateStrands")));
         assert!(matches("*Strands", "0", Some("CS_InterpolateStrands")));
+        assert!(matches("*polate*", "0", Some("CS_InterpolateStrands")));
+        assert!(!matches("*Shadow*", "0", Some("CS_InterpolateStrands")));
         assert!(!matches("CS_X", "0", None));
     }
 }
