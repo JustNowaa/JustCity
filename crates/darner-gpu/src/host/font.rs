@@ -560,6 +560,24 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
+/// [`glyph`] for a whole character, with the Turkish capitals the Turkish menu uses
+/// (`host/menu_tr.rs`): Ç Ğ İ Ö Ş Ü, drawn in the same 5x7 style. Dotless capital I is the
+/// plain `I`; the font has no lower case, so lower-case Turkish letters fall through to the
+/// unknown box, as any non-ASCII letter did before. ASCII is [`glyph`] unchanged.
+#[rustfmt::skip]
+pub(super) const fn glyph_char(c: char) -> [u8; 7] {
+    match c {
+        'Ç' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10001, 0b01110, 0b00100],
+        'Ğ' => [0b01010, 0b01110, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
+        'İ' => [0b00100, 0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'Ö' => [0b01010, 0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'Ş' => [0b01111, 0b10000, 0b01110, 0b00001, 0b11110, 0b00100, 0b00100],
+        'Ü' => [0b01010, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        _ if (c as u32) < 128 => glyph(c as u8),
+        _ => glyph(b'#'),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

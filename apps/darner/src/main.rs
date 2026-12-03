@@ -330,10 +330,13 @@ fn check_d3d12_beside() {
 }
 
 #[derive(Parser)]
+// `name` stays "darner" because the executable is still darner.exe (the data folder
+// %LOCALAPPDATA%\darner, the settings file and the shader cache are keyed on that name); the
+// about line carries the Nowa branding. Nowa is a modified version of Darner.
 #[command(
     name = "darner",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Nowa (a modified version of Darner): run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]

@@ -1,5 +1,12 @@
 <p align="center"><img src="docs/darner-logo.png" alt="Darner" width="260"></p>
 
+> **Nowa** is a modified version of **Darner** (GPL-3.0-or-later): the same program with its
+> user-visible name changed to Nowa and its in-program menus translated to Turkish. All of
+> Darner's copyright and credit lines are kept (see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md)).
+> The `DARNER_*` switches, the settings file and the `%LOCALAPPDATA%\darner` data folder keep
+> their names, so existing shader and pipeline caches keep working. Bu, Darner'ın Türkçe
+> menülü, Nowa adlı değiştirilmiş bir sürümüdür.
+
 # Darner
 
 **Darner is an emulator for Xbox Series X|S games on Windows PCs.** It runs a game's own code

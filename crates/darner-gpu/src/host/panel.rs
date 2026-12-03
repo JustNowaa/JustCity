@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, V
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{Canvas, Face, Rgb, border, bpp, layout_scale, s, shadow, text_px, theme, ui_scale};
+use super::menu_tr::tr;
 use super::{Host, HostList, transition};
 
 /// How often the numbers change.
@@ -568,15 +569,16 @@ fn render_stats(rows: &[StatRow], graphs: Option<&[Vec<f32>]>, pct: u32) -> Opti
             StatRow::Metric { label, value, color, bold, small } => {
                 let px = if *small { m.small_face } else { m.face };
                 let name = if *small { theme::MUTED } else { theme::LABEL };
+                let label = tr(label);
                 c.text(left, y as i32, label, Face::mono(px, false), name, shade);
                 // (A number too long for its row, as a long build name, is cut, not drawn over the name.)
                 let room = right - left - c.text_width(label, Face::mono(px, false)) - c.text_width(" ", Face::mono(px, false));
-                let value = c.fitted(value, Face::mono(px, *bold), room);
+                let value = c.fitted(tr(value), Face::mono(px, *bold), room);
                 c.text_right(right, y as i32, value, Face::mono(px, *bold), *color, shade);
             }
             StatRow::Line(text) => {
                 let face = Face::mono(m.small_face, false);
-                let text = c.fitted(text, face, right - left);
+                let text = c.fitted(tr(text), face, right - left);
                 c.text(left, y as i32, text, face, theme::MUTED, shade);
             }
             StatRow::Divider => c.fill_rect(m.pad, y + m.divider_at, w - m.pad, y + m.divider_at + line, theme::DIVIDER),
@@ -602,9 +604,10 @@ fn render_stats(rows: &[StatRow], graphs: Option<&[Vec<f32>]>, pct: u32) -> Opti
             // Its name in its corner, on a patch of the graph's background: the bars under it
             // are bright.
             let face = Face::mono(text_px(9, pct), true);
-            let patch = c.text_width(GRAPH_NAMES[i], face).max(0) as u32 + 2 * line + 2;
+            let graph_name = tr(GRAPH_NAMES[i]);
+            let patch = c.text_width(graph_name, face).max(0) as u32 + 2 * line + 2;
             c.fill_rect(x0, top, (x0 + patch).min(x1), top + (face.px + 2 * line).min(m.graph), theme::GRAPH_BG);
-            c.text(x0 as i32 + 2, top as i32, GRAPH_NAMES[i], face, theme::TEXT, 0);
+            c.text(x0 as i32 + 2, top as i32, graph_name, face, theme::TEXT, 0);
         }
     }
     Some((c, height))
@@ -640,7 +643,7 @@ fn render_notice(lines: &[String], kind: Kind, pct: u32) -> Option<Canvas> {
     c.stroke_border(border(pct), h, theme::BORDER);
     c.top_gradient_bar(w, bar(pct), theme::PINK, theme::CYAN);
     for (i, line) in lines.iter().enumerate() {
-        let text: String = line.chars().take(columns).collect();
+        let text: String = tr(line).chars().take(columns).collect();
         let face = Face::mono(px, i == 0);
         let text = c.fitted(&text, face, (w - 2 * left) as i32);
         let color = if i == 0 { theme::CYAN } else { theme::TEXT };
@@ -682,7 +685,7 @@ fn render_advisor(lines: &[String], pct: u32) -> Option<(Canvas, u32)> {
     for (i, line) in lines.iter().enumerate() {
         let (color, bold) = advice_look(i, line);
         let face = Face::mono(px, bold);
-        let line = c.fitted(line, face, (w - 2 * left) as i32);
+        let line = c.fitted(tr(line), face, (w - 2 * left) as i32);
         c.text(left as i32, (top + i as u32 * step) as i32, line, face, color, shadow(pct));
     }
     Some((c, height))
