@@ -3818,6 +3818,20 @@ pub(crate) fn wait_spin() -> u64 {
 /// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
+fn default_wide_threads(logical: usize, fast_cores: Option<usize>) -> usize {
+    let base = (logical * 3 / 8).clamp(2, 8);
+    match fast_cores {
+        // On hybrid CPUs the helpers and `darner-submit` are kept on the fast
+        // cores (`keep_helper_on_fast_cores`), and `darner-submit` participates
+        // in `wide_each_scoped` itself: spawning `fast` helpers puts `fast + 1`
+        // spinning ABOVE_NORMAL threads onto `fast` P-cores (e.g., 9 threads on
+        // the 8 non-SMT Lion Cove P-cores of Core Ultra 9 275HX). Leaving one
+        // fast core for `darner-submit` eliminates barrier oversubscription.
+        Some(fast) if fast > 2 => base.min(fast - 1).max(2),
+        _ => base,
+    }
+}
+
 fn wide_threads() -> usize {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
@@ -3825,7 +3839,10 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (DARNER_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    asked.unwrap_or_else(|| {
+        let logical = std::thread::available_parallelism().map_or(11, |n| n.get());
+        default_wide_threads(logical, crate::cores::fast_core_count())
+    })
 }
 
 /// Picks the deepest runnable scoped slot under `workers.queue`, incrementing
@@ -14456,7 +14473,7 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod wide_chunk_tests {
-    use super::{claim, shares, wide_each_from};
+    use super::{claim, default_wide_threads, shares, wide_each_from};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -14490,6 +14507,21 @@ mod wide_chunk_tests {
             });
             assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
         }
+    }
+
+    #[test]
+    fn hybrid_wide_threads_leave_a_fast_core_for_submit() {
+        // Core Ultra 9 275HX: 8 non-SMT P-cores + 16 E-cores -> 7 helpers + 1 submit = 8 P-cores.
+        assert_eq!(default_wide_threads(24, Some(8)), 7);
+        // Core i5-13600K: 6P/12T + 8E = 20 logical -> 7 helpers (fits in 12 fast threads).
+        assert_eq!(default_wide_threads(20, Some(12)), 7);
+        // Core i9-14900K: 8P/16T + 16E = 32 logical -> 8 helpers.
+        assert_eq!(default_wide_threads(32, Some(16)), 8);
+        // Small 4P + 4E hybrid -> 3 helpers + 1 submit = 4 P-cores.
+        assert_eq!(default_wide_threads(8, Some(4)), 3);
+        // Homogeneous CPUs (e.g. Ryzen 7 7800X3D, Ryzen 9 9950X3D): unchanged 3/8 formula.
+        assert_eq!(default_wide_threads(16, None), 6);
+        assert_eq!(default_wide_threads(32, None), 8);
     }
 }
 

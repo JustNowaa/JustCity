@@ -367,15 +367,19 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`DARNER_VIEW_THREADS`, 4 with this one, 6 for records; 1:
-/// on this one alone). Those for `records`, the heaps' records copied as
+/// kept for making descriptors (`DARNER_VIEW_THREADS`; defaults to 8 on hosts
+/// with 12+ logical cores, else 4 for views / 6 for records; 1: on this one
+/// alone). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("DARNER_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            // (Nowa: the wider default goes with the same switch, so DARNER_HYBRID_OFFLOAD=0 is the old behaviour whole)
+            let wide = crate::cores::hybrid_offload_enabled() && std::thread::available_parallelism().map_or(0, |n| n.get()) >= 12;
+            let default = if wide { 8usize } else if records { 6usize } else { 4usize };
+            let threads = std::env::var("DARNER_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
             Pool::new(if records { "darner-records" } else { "darner-views" }, threads.clamp(1, 16))
         })
         .each(count, f);

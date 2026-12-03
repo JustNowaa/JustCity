@@ -39,6 +39,64 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The sets slower than the fastest class (E-cores on hybrid Intel processors),
+/// empty when all cores share one class.
+fn slow_of(sets: &[(u32, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect()
+}
+
+/// Slow-core sets eligible for background offloading on hybrid processors: at
+/// least four slow logical processors so pipeline compilation, DirectStorage
+/// decompression and D3D background compiles do not starve on tiny E-clusters
+/// (Core Ultra 9 275HX has 8 P-cores + 16 E-cores; 13600K has 12 + 8).
+fn hybrid_offload_sets(sets: &[(u32, u8)]) -> Vec<u32> {
+    let slow = slow_of(sets);
+    if slow.len() >= 4 { slow } else { Vec::new() }
+}
+
+/// Cached `(fast_sets, slow_offload_sets, total_logical)` from the system's
+/// CPU sets of group 0.
+fn hybrid_topology() -> &'static (Vec<u32>, Vec<u32>, usize) {
+    static TOPO: std::sync::OnceLock<(Vec<u32>, Vec<u32>, usize)> = std::sync::OnceLock::new();
+    TOPO.get_or_init(|| {
+        let sets = cpu_sets();
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        (fast_of(&classes), hybrid_offload_sets(&classes), sets.len())
+    })
+}
+
+/// Number of fast logical processors on a hybrid processor (`None` when all
+/// cores share one efficiency class, e.g. AMD X3D or non-hybrid CPUs).
+pub(crate) fn fast_core_count() -> Option<usize> {
+    let (fast, _, _) = hybrid_topology();
+    (!fast.is_empty()).then_some(fast.len())
+}
+
+/// Whether background layer work (pipeline makers, DirectStorage workers,
+/// pre-allocators, texture-park worker, D3D background shader compiles) is
+/// steered onto the slow cores of a hybrid processor (`DARNER_HYBRID_OFFLOAD=0` disables).
+pub(crate) fn hybrid_offload_enabled() -> bool {
+    crate::toggled!("DARNER_HYBRID_OFFLOAD")
+}
+
+/// Slow-core CPU sets used for background offloading on a hybrid processor,
+/// when enabled and the process is not dual-CCD placed.
+fn hybrid_slow() -> Option<&'static [u32]> {
+    if !hybrid_offload_enabled() || placed().is_some() {
+        return None;
+    }
+    let (_, slow, _) = hybrid_topology();
+    (!slow.is_empty()).then_some(slow.as_slice())
+}
+
+/// CPU sets reserved for background threads (`keep_off_the_frames_cores`,
+/// D3D background compiles): the non-V-Cache CCD when `DARNER_CACHE_CORES=1`,
+/// else the E-cores of a hybrid processor (`DARNER_HYBRID_OFFLOAD=1`).
+fn background_sets() -> Option<&'static [u32]> {
+    placed().map(|h| h.1.as_slice()).or_else(hybrid_slow)
+}
+
 /// The sets of the fastest class from logical processor `from` on, if there
 /// are slower ones too.
 fn fast_from(sets: &[(u32, u8, u8, u8)], from: u8) -> Vec<u32> {
@@ -169,6 +227,16 @@ pub(crate) fn place_process() {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
             carve_submit_core_alone();
+            if let Some(slow) = hybrid_slow() {
+                let (fast, _, total) = hybrid_topology();
+                tracing::info!(
+                    fast = fast.len(),
+                    slow = slow.len(),
+                    total,
+                    "hybrid processor: pipeline makers, DirectStorage, pre-allocators and D3D background compiles run on the slow cores (DARNER_HYBRID_OFFLOAD=0: off)"
+                );
+                spawn_runtime_compile_watcher();
+            }
             return;
         };
         let sets = cpu_sets();
@@ -211,17 +279,23 @@ pub(crate) fn place_process() {
             submit_set = carved.unwrap_or(0),
             "the process runs on the logical processors under the larger cache, pipeline makers, DirectStorage and the runtime's background compiles on the others (DARNER_CACHE_CORES=1)"
         );
-        let watch = std::thread::Builder::new().name("darner-cores".to_owned()).spawn(|| {
-            keep_off_the_frames_cores("darner-cores");
-            loop {
-                keep_runtime_compiles_off_the_frames_cores();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        });
-        if let Err(error) = watch {
-            tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
+        spawn_runtime_compile_watcher();
+    });
+}
+
+/// Spawns `darner-cores` to steer Windows D3D background compile threads onto
+/// [`background_sets`].
+fn spawn_runtime_compile_watcher() {
+    let watch = std::thread::Builder::new().name("darner-cores".to_owned()).spawn(|| {
+        keep_off_the_frames_cores("darner-cores");
+        loop {
+            keep_runtime_compiles_off_the_frames_cores();
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
     });
+    if let Err(error) = watch {
+        tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
+    }
 }
 
 /// Where the process is not put on one half ([`place_process`]): on a processor of one core class
@@ -288,7 +362,7 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         THREAD_SET_LIMITED_INFORMATION,
     };
     static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let Some((_, rest)) = placed() else { return };
+    let Some(rest) = background_sets() else { return };
     let mut moved = 0;
     // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
     unsafe {
@@ -322,7 +396,7 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         CloseHandle(snapshot);
     }
     if moved > MOVED.swap(moved, std::sync::atomic::Ordering::Relaxed) {
-        tracing::info!(threads = moved, "the runtime's background compiles run on the half the frames' are not on");
+        tracing::info!(threads = moved, "the runtime's background compiles run off the frames' cores");
     }
 }
 
@@ -332,10 +406,11 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 }
 
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
-/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+/// the background cores (the other CCD under `DARNER_CACHE_CORES=1`, or the slow cores of a hybrid processor under
+/// `DARNER_HYBRID_OFFLOAD=1`); nothing where neither applies. Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let Some((_, rest)) = placed() else { return };
+    let Some(rest) = background_sets() else { return };
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
@@ -376,7 +451,7 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
     if fast.is_empty() {
         return;
     }
-    let back = placed().map(|h| &h.1);
+    let back = background_sets();
     let (list, n) = match (hold, back) {
         (true, _) => (fast.as_ptr(), fast.len() as u32),
         (false, Some(rest)) => (rest.as_ptr(), rest.len() as u32),
@@ -390,9 +465,9 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
 }
 
 /// The logical processors [`keep_off_the_frames_cores`] puts a thread on: the other half where
-/// the process was placed, else all of them.
+/// the process was placed, the slow cores on a hybrid processor, else all of them.
 pub(crate) fn off_the_frames_cores() -> usize {
-    placed().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |h| h.1.len())
+    background_sets().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |s| s.len())
 }
 
 /// `DARNER_FAST_CORES`: 0: no thread asks; 1 (the default): the threads a
@@ -418,7 +493,10 @@ pub(crate) fn keep_submit_core(what: &str) {
     let prio = match std::env::var("DARNER_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
         Some(p) => p.clamp(-2, 2),
         None => {
-            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
+            if PLACED.load(std::sync::atomic::Ordering::Acquire)
+                || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire)
+                || hybrid_slow().is_some()
+            {
                 THREAD_PRIORITY_HIGHEST
             } else {
                 THREAD_PRIORITY_ABOVE_NORMAL
@@ -513,12 +591,7 @@ fn select_fast_cores(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
-        let sets = cpu_sets();
-        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-        (fast_of(&classes), sets.len())
-    });
+    let (fast, _, of) = hybrid_topology();
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
         return;
@@ -701,6 +774,22 @@ mod tests {
         assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 4), [257]);
         assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 0), [256, 257]);
         assert!(fast_from(&[(256, 0, 0, 0), (257, 0, 4, 2)], 0).is_empty());
+        // Hybrid Core Ultra 9 275HX topology: 8 non-SMT Lion Cove P-cores + 16 Skymont E-cores.
+        let mut arrow_lake = Vec::new();
+        for i in 0..8u32 {
+            arrow_lake.push((256 + i, 1u8));
+        }
+        for i in 8..24u32 {
+            arrow_lake.push((256 + i, 0u8));
+        }
+        assert_eq!(fast_of(&arrow_lake).len(), 8);
+        assert_eq!(slow_of(&arrow_lake).len(), 16);
+        assert_eq!(hybrid_offload_sets(&arrow_lake).len(), 16);
+        // Tiny E-cluster (< 4 slow logical processors): do not offload background pools there.
+        assert!(hybrid_offload_sets(&[(256, 1), (257, 1), (258, 0), (259, 0)]).is_empty());
+        // Homogeneous topology: no slow cores.
+        assert!(slow_of(&[(256, 0), (257, 0), (258, 0), (259, 0)]).is_empty());
+        assert!(hybrid_offload_sets(&[(256, 0), (257, 0), (258, 0), (259, 0)]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
         std::thread::spawn(|| {

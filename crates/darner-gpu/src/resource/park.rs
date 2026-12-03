@@ -107,6 +107,7 @@ pub(crate) fn start() {
     }
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("darner-park".into()).spawn(|| {
+            crate::cores::keep_off_the_frames_cores("darner-park");
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 tick();
