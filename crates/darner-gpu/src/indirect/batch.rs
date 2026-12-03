@@ -346,6 +346,7 @@ pub(super) fn record(
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget_gpu);
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        crate::probe::pass(2);
         // `dst`'s transition makes the clamped records visible to
         // `ExecuteIndirect`; `budget_buf` is ordered by the next clamp's
         // scoped UAV barrier or `card_budget_out`'s copy transition.

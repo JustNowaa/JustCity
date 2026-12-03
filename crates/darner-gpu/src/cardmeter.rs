@@ -524,7 +524,7 @@ static PROGRAMS: Mutex<Option<std::collections::HashMap<String, String>>> = Mute
 /// The title's own name of the program in a shader container: the text
 /// before `_<8 hex digits>_Wrapped` (`CS_ShadowRenderTiledCascades`,
 /// `PS_HeatHaze`, ...), if it holds one.
-fn program_name(bytes: &[u8]) -> Option<String> {
+pub(crate) fn program_name(bytes: &[u8]) -> Option<String> {
     const END: &[u8] = b"_Wrapped";
     let at = bytes.windows(END.len()).position(|w| w == END)?;
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';

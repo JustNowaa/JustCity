@@ -2797,6 +2797,9 @@ impl State {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
         }
+        if crate::probe::out(p) {
+            return false;
+        }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
@@ -5357,7 +5360,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if self.sky_miss_left_out(p) {
+        if self.sky_miss_left_out(p) || crate::probe::out(p) {
             return;
         }
         if !self.bind(list, p, true) {
@@ -7302,6 +7305,9 @@ impl State {
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces (DARNER_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
+        if crate::probe::out(p) {
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256

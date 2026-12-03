@@ -557,6 +557,7 @@ fn record_clamp(
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
+            crate::probe::pass(usize::from(ahead));
         }
         crate::barstat::rb(l, &[after]);
     }

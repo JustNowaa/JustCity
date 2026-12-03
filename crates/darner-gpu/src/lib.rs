@@ -259,6 +259,7 @@ mod popwatch;
 pub mod procmem;
 #[cfg(windows)]
 mod primitive;
+mod probe;
 pub mod query;
 pub mod queue;
 #[cfg(windows)]
