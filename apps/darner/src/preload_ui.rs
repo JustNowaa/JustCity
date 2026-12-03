@@ -413,7 +413,7 @@ mod window {
             AdjustWindowRect(&mut r, style, 0);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
-            let title = wide("Darner");
+            let title = wide("Nowa");
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),

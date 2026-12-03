@@ -894,7 +894,7 @@ fn ask_reset(gone: &[String]) -> bool {
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW};
         let mut text = String::from(
-            "This version of Darner changes how textures and video memory are handled, and its built-in engine settings are the ones tested to work best with it.\n\nYour settings file has engine switches from an earlier version, or set by hand, that would override them:\n\n",
+            "This version of Nowa changes how textures and video memory are handled, and its built-in engine settings are the ones tested to work best with it.\n\nYour settings file has engine switches from an earlier version, or set by hand, that would override them:\n\n",
         );
         for line in gone.iter().take(24) {
             text.push_str("    ");
@@ -908,7 +908,7 @@ fn ask_reset(gone: &[String]) -> bool {
             "\nRecommended: remove these lines so the tested defaults apply. Your picture, texture quality, video memory limit, frame generation, controls and stats panel choices are kept, and your file as it was is saved as darner-settings.txt.before-v2.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
         );
         let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (text, caption) = (wide(&text), wide("Darner: recommended settings"));
+        let (text, caption) = (wide(&text), wide("Nowa: recommended settings"));
         // SAFETY: both strings are NUL-terminated and live through the call; no owner window.
         let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
         answer == IDYES

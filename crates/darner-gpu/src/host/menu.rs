@@ -45,7 +45,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
 };
 
-use super::font::{Canvas, Face, Rgb, border, bpp, glyph, layout_scale, s, shadow, text_px, theme, ui_scale};
+use super::font::{Canvas, Face, Rgb, border, bpp, glyph_char, layout_scale, s, shadow, text_px, theme, ui_scale};
+use super::menu_tr::tr;
 use super::{Host, HostList, transition};
 
 /// The longest line of text in the box, in characters: what a row does, a note.
@@ -115,7 +116,7 @@ const IMPORT_NAME: usize = 56;
 fn shown_name(name: &str) -> String {
     name.chars()
         .map(|c| c.to_ascii_uppercase())
-        .map(|c| if c.is_ascii() && glyph(c as u8) != glyph(b'#') { c } else { '-' })
+        .map(|c| if glyph_char(c) != glyph_char('\u{FFFF}') { c } else { '-' })
         .take(IMPORT_NAME)
         .collect()
 }
@@ -199,8 +200,9 @@ const ABOUT_S_RES: [&str; 3] = [
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
-/// The last line of the box: where this build comes from.
-const REPO: &str = "CODEFLOE.COM/TRUSTNO1/DARNER";
+/// The last line of the box: Nowa is a modified version of Darner, and where Darner comes
+/// from (kept visible for the licence; see LICENSE and CREDITS).
+const REPO: &str = "NOWA - DARNER TABANLI: CODEFLOE.COM/TRUSTNO1/DARNER";
 const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
@@ -1363,13 +1365,15 @@ fn render(view: &View, layout: &Layout) -> Option<Canvas> {
     c.stroke_border(line, l.height, theme::BORDER);
     c.top_gradient_bar(l.width, l.bar, theme::PINK, theme::CYAN);
 
-    c.text(left, l.title_y as i32, view.title, Face::head(l.title_px), theme::TEXT, shade);
-    c.text_right(right, l.hint_y as i32, view.hint, Face::mono(l.hint_px, false), theme::MUTED, shade);
-    c.text(left, l.help_y as i32, view.help, Face::mono(l.help_px, false), theme::MUTED, shade);
+    c.text(left, l.title_y as i32, tr(view.title), Face::head(l.title_px), theme::TEXT, shade);
+    c.text_right(right, l.hint_y as i32, tr(view.hint), Face::mono(l.hint_px, false), theme::MUTED, shade);
+    let help_face = Face::mono(l.help_px, false);
+    let help = c.fitted(tr(view.help), help_face, right - left);
+    c.text(left, l.help_y as i32, help, help_face, theme::MUTED, shade);
     c.fill_rect(l.pad, l.divider_y, l.width - l.pad, l.divider_y + line, theme::DIVIDER);
 
     if let Some(lead) = view.lead {
-        c.text(l.label_x as i32, (l.band(0).0 + l.row_text) as i32, lead, Face::mono(l.row_px, false), theme::AMBER, shade);
+        c.text(l.label_x as i32, (l.band(0).0 + l.row_text) as i32, tr(lead), Face::mono(l.row_px, false), theme::AMBER, shade);
     }
     for (i, row) in view.rows.iter().enumerate().take(ROWS - view.first_slot()) {
         let picked = view.picked == Some(i);
@@ -1385,31 +1389,32 @@ fn render(view: &View, layout: &Layout) -> Option<Canvas> {
         let name = if picked { theme::TEXT } else { theme::LABEL };
         match row {
             Row::Setting { label, value, colour, mark } => {
-                c.text(l.label_x as i32, y, label, face, name, shade);
+                c.text(l.label_x as i32, y, tr(label), face, name, shade);
                 let mark_face = Face::mono(l.mark_px, true);
-                let mark_room = if mark.is_empty() { 0 } else { c.text_width(mark, mark_face) + c.text_width(" ", mark_face) };
+                let shown_mark = tr(mark);
+                let mark_room = if mark.is_empty() { 0 } else { c.text_width(shown_mark, mark_face) + c.text_width(" ", mark_face) };
                 // `< VALUE >`: the value begins where a click begins to step on. One too long
                 // (a card's name, a value set by hand) is cut before the mark.
                 let room = right - mark_room - l.step_x as i32 - c.text_width(" >", face);
-                let value = c.fitted(value, face, room);
+                let value = c.fitted(tr(value), face, room);
                 c.text(l.value_x as i32, y, "<", face, *colour, shade);
                 c.text(l.step_x as i32, y, value, face, *colour, shade);
                 let end = l.step_x as i32 + c.text_width(value, face);
                 c.text(end, y, " >", face, *colour, shade);
                 if !mark.is_empty() {
                     let colour = if mark.starts_with('*') { theme::AMBER } else { theme::MINT };
-                    c.text_right(right, y + s(2, lp) as i32, mark, mark_face, colour, shade);
+                    c.text_right(right, y + s(2, lp) as i32, shown_mark, mark_face, colour, shade);
                 }
             }
             Row::Bind { label, value } => {
-                c.text(l.label_x as i32, y, label, face, name, shade);
+                c.text(l.label_x as i32, y, tr(label), face, name, shade);
                 let colour = if value == "NONE" { theme::MUTED } else { theme::CYAN };
-                let value = c.fitted(value, face, right - l.value_x as i32);
+                let value = c.fitted(tr(value), face, right - l.value_x as i32);
                 c.text(l.value_x as i32, y, value, face, colour, shade);
             }
             Row::Line { text, colour, strong } => {
                 let face = Face::mono(l.row_px, *strong);
-                let text = c.fitted(text, face, right - l.label_x as i32);
+                let text = c.fitted(tr(text), face, right - l.label_x as i32);
                 c.text(l.label_x as i32, y, text, face, *colour, shade);
             }
         }
@@ -1418,11 +1423,13 @@ fn render(view: &View, layout: &Layout) -> Option<Canvas> {
     c.fill_rect(l.pad, l.footer_y, l.width - l.pad, l.footer_y + line, theme::DIVIDER);
     let foot = Face::mono(l.foot_px, false);
     for (i, about) in view.about.iter().enumerate() {
+        let about = c.fitted(tr(about), foot, right - left);
         c.text(left, (l.about_y + i as u32 * l.foot_step) as i32, about, foot, view.about_colour, shade);
     }
-    let note = c.fitted(&view.note, foot, right - left);
+    let note = c.fitted(tr(&view.note), foot, right - left);
     c.text(left, l.note_y as i32, note, foot, theme::AMBER, shade);
-    c.text(left, l.repo_y as i32, REPO, foot, theme::MUTED, shade);
+    let repo = c.fitted(REPO, foot, right - left);
+    c.text(left, l.repo_y as i32, repo, foot, theme::MUTED, shade);
     Some(c)
 }
 
