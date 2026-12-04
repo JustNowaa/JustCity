@@ -22,6 +22,7 @@
 pub(super) const TABLE: &[(&str, &str)] = &[
     // --- The box's title (the F1 header). ---
     ("JUSTCITY SETTINGS", "JUSTCITY AYARLARI"),
+    ("JUSTCITY - BUILT ON THE DARNER ENGINE", "JUSTCITY - DARNER MOTORU ÜZERİNE GELİŞTİRİLMİŞTİR"),
 
     // --- Navigation hints and help lines. ---
     ("F1 OR ESC CLOSES", "F1 VEYA ESC KAPATIR"),
@@ -471,6 +472,12 @@ pub(super) const TABLE: &[(&str, &str)] = &[
 /// `s` in Turkish if the table has it, else `s` unchanged (English fallback, never a panic).
 /// A plain scan: the table is small and the menu and panel are drawn rarely.
 pub(super) fn tr(s: &str) -> &str {
+    // JustCity: `DARNER_LANG=en` (the launcher's TR/EN switch; a start passes it on) leaves the
+    // text as the code has it, in English. Not given: Turkish, as before.
+    static ENGLISH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENGLISH.get_or_init(|| std::env::var("DARNER_LANG").is_ok_and(|v| v.trim() == "en")) {
+        return s;
+    }
     TABLE.iter().find(|(english, _)| *english == s).map_or(s, |(_, turkish)| turkish)
 }
 

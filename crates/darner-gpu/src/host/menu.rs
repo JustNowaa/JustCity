@@ -202,7 +202,7 @@ const ABOUT_S_RES: [&str; 3] = [
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: Nowa is a modified version of Darner, and where Darner comes
 /// from (kept visible for the licence; see LICENSE and CREDITS).
-const REPO: &str = "JUSTCITY - DARNER MOTORU ÜZERİNE GELİŞTİRİLMİŞTİR";
+const REPO: &str = "JUSTCITY - BUILT ON THE DARNER ENGINE";
 const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
@@ -1323,7 +1323,7 @@ impl View {
         out.push(String::new());
         out.extend(self.about.iter().map(|l| (*l).to_owned()));
         out.push(self.note.clone());
-        out.push(REPO.to_owned());
+        out.push(tr(REPO).to_owned());
         out
     }
 }
@@ -1428,7 +1428,7 @@ fn render(view: &View, layout: &Layout) -> Option<Canvas> {
     }
     let note = c.fitted(tr(&view.note), foot, right - left);
     c.text(left, l.note_y as i32, note, foot, theme::AMBER, shade);
-    let repo = c.fitted(REPO, foot, right - left);
+    let repo = c.fitted(tr(REPO), foot, right - left);
     c.text(left, l.repo_y as i32, repo, foot, theme::MUTED, shade);
     Some(c)
 }
@@ -3262,7 +3262,7 @@ mod tests {
                 assert_eq!(lines.len(), LINES as usize);
                 let n = lines.len();
                 assert!(lines[n - 2].starts_with("* = CHANGED") || lines[n - 2] == note, "{}", lines[n - 2]);
-                assert_eq!(lines[n - 1], REPO);
+                assert_eq!(lines[n - 1], tr(REPO));
                 // What a preload costs, and what MFG Unlocker is, is said while it is picked, and only then.
                 let about = &lines[n - 5..n - 2];
                 if at == ITEMS.len() + PRELOAD {

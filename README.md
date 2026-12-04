@@ -2,114 +2,118 @@
 
 # JustCity
 
-**JustCity, Darner motoru üzerine geliştirilmiştir.**
+**English** · [Türkçe](README.tr.md)
 
-JustCity, [Darner](https://git.gtahub.st/TrustNo1/Darner) motorunun değiştirilmiş bir sürümüdür ve
-aynı lisansla (GPL-3.0-or-later) dağıtılır. Darner'ın bütün telif ve emek satırları korunur:
-[LICENSE](LICENSE), [CREDITS.md](CREDITS.md).
+**JustCity is built on the Darner engine.**
 
-> **Bu depoda oyun dosyası yoktur ve olmayacaktır.** JustCity yalnızca bir uyumluluk katmanıdır;
-> çalışması için oyunun **kendi yasal kopyanın** Xbox Series klasörü gerekir
-> (`game_scarlett_master.exe` dosyasının olduğu klasör). Oyun dosyası, anahtar ya da bunlara giden
-> bağlantı istemeyin ve paylaşmayın.
+JustCity is a modified version of the [Darner](https://git.gtahub.st/TrustNo1/Darner) engine and is
+distributed under the same licence (GPL-3.0-or-later). All of Darner's copyright and credit lines
+are kept: [LICENSE](LICENSE), [CREDITS.md](CREDITS.md).
 
-Destek olmak istersen: <https://buymeacoffee.com/justnowaaac>
+> **This repository holds no game files and never will.** JustCity is only a compatibility layer;
+> to run it you need the Xbox Series folder of **your own legal copy** of the game (the folder with
+> `game_scarlett_master.exe`). Do not ask for or share game files, keys, or links to them.
 
-## Ne yapar
+Support the project: <https://buymeacoffee.com/justnowaaac>
 
-- **Başlatıcı:** `JustCity.exe`'ye çift tıklayınca önce başlatıcı açılır. Ana grafik ayarları
-  buradan değişir, seçtiğin ayarlar ve donanımın için kabaca bir FPS tahmini gösterir.
-- **Oyun hazırlığı:** "Hazırla" butonu oyunun shader'larını çevirir ve pipeline'larını derler; bir
-  kere yapılır, oyun içi takılmaları azaltır. Hazırlamadan "OYNA"ya basarsan önce uyarır.
-- **Hazır ayarlar:** RTX 4050 6 GB üzerinde denenmiş bir ayar setiyle açılır (aşağıda).
-- **Türkçe menü:** Oyunun içinde **F1** ile açılan ayar menüsü Türkçedir ve bütün ayarları içerir.
+## What it does
 
-## Gerekenler
+- **Launcher:** a double click on `JustCity.exe` opens the launcher first. The main graphics
+  settings are changed there, and it shows a rough FPS estimate for your settings and hardware.
+- **Game preparation:** one button translates the game's shaders and compiles its pipelines. It is
+  done once and takes away most of the stutter. **PLAY** on a game that is not prepared does not
+  start it: it tells you what to do and prepares it with one click.
+- **Tested settings:** it starts with one set of settings tested on an RTX 4050 6 GB (below).
+- **English and Turkish:** the launcher and the in-game **F1** settings menu are in both languages.
+  The launcher follows Windows' language; the **TR / EN** switch at its top right changes it.
 
-- Windows 10 ya da 11 (64 bit), AVX2 destekli işlemci
-- 32 GB RAM önerilir, oyun SSD'de olmalı
-- NVIDIA GeForce RTX ekran kartı ve güncel sürücü (RTX 20 ve sonrası; frame generation için RTX 40
-  ve sonrası). AMD ve Intel kartlarda açılabilir ama denenmedi.
-- Oyunun kendi kopyanın klasörü
+## Requirements
 
-## Kurulum
+- Windows 10 or 11 (64-bit), a CPU with AVX2
+- 32 GB of RAM recommended, the game on an SSD, and a page file of 16 GB or more
+- An NVIDIA GeForce RTX card with a recent driver (RTX 20 or later; RTX 40 or later for frame
+  generation). AMD and Intel cards may start but are untested.
+- The folder of your own copy of the game
 
-1. [Releases](https://github.com/JustNowaa/JustCity/releases/latest) sayfasından en yeni zip'i indir
-   ve içinden `JustCity.exe`'yi çıkar (ya da aşağıdaki gibi kaynaktan derle).
-2. Dosyayı oyun klasörüne, `game_scarlett_master.exe`'nin yanına koy.
-   Başka bir klasörde tutmak istersen yanına `oyun-yolu.txt` adlı bir dosya aç ve ilk satırına
-   `game_scarlett_master.exe`'nin tam yolunu yaz.
-3. `JustCity.exe`'ye çift tıkla. Windows "yayıncı bilinmiyor" derse: "Ek bilgi" → "Yine de çalıştır"
-   (dosya imzalı değil).
-4. Başlatıcıda **Hazırla**'ya bas. Oyun bu bilgisayarda hiç açılmadıysa ilk hazırlık kısadır;
-   oyunu bir kere açıp kapattıktan sonra tekrar **Hazırla**'ya basınca tam hazırlık yapılır
-   (uzun sürebilir, bir kere yapılır).
-5. **OYNA**.
+## Installing
 
-İlk açılışta NVIDIA'nın DLSS ve frame generation dosyalarını (yaklaşık 70 MB) NVIDIA'nın kendi
-GitHub'ından indirmek isteyip istemediğini bir kere sorar. Bu dosyalar NVIDIA'nındır, bu programın
-parçası değildir; hayır dersen oyun yine çalışır.
+1. Download the newest zip from [Releases](https://github.com/JustNowaa/JustCity/releases/latest)
+   and take `JustCity.exe` out of it (or build it from source, below).
+2. Put the file into the game's folder, beside `game_scarlett_master.exe`.
+   To keep it in another folder, make a file named `oyun-yolu.txt` beside it and write the full path
+   of `game_scarlett_master.exe` on its first line.
+3. Double-click `JustCity.exe`. If Windows says the publisher is unknown: "More info" → "Run anyway"
+   (the file is not signed).
+4. Press **PLAY** and follow the steps it shows. On a PC where the game has never run, the first
+   preparation is short; after the game has been started and closed once, PLAY asks for the full
+   preparation (it can take long, and is done once).
 
-## Ayarlar
+The first start asks once whether to download NVIDIA's DLSS and frame generation files (about
+70 MB) from NVIDIA's own GitHub. They are NVIDIA's and not part of this program; say no and the
+game still runs.
 
-Başlangıç ayarları (başlatıcıdan ya da oyunda F1 ile değişir): Hızlı profil (Series S görüntüsü),
-sahne 1280x720, DLSS Kalite ile 2560x1440'a, orta doku, frame generation 2x (kart destekliyorsa),
-keskinlik 0.5, klavye ve fare açık, oyunun kendi ayrıntı ayarları en hafif değerlerinde.
+## Settings
 
-Ayarlar, kayıtlar, önbellek ve günlükler `%LOCALAPPDATA%\JustCity` klasöründedir. Başka bir klasör
-istersen `JustCity.exe`'nin yanına `ev-klasoru.txt` açıp ilk satırına klasörün yolunu yaz
-(ya da `DARNER_HOME` değişkenini ayarla). Ayar dosyası `justcity-settings.txt`, oyun günlükleri
-`logs\justcity-play-<tarih>-<saat>-<numara>.log`.
+Starting settings (change them in the launcher, or in the game with F1): the Fast profile (the
+Series S picture), a 1280x720 scene, DLSS Quality to 2560x1440, medium textures, frame generation 2x
+where the card has it, sharpening 0.5, mouse and keyboard on, and the game's own detail settings at
+their lightest.
 
-### F1 menüsü
+Settings, saves, caches and logs are in `%LOCALAPPDATA%\JustCity`. For another folder, make a file
+named `ev-klasoru.txt` beside `JustCity.exe` with the folder's path on its first line (or set
+`DARNER_HOME`). The settings file is `justcity-settings.txt`; the play logs are
+`logs\justcity-play-<date>-<time>-<number>.log`.
 
-Oyunun içinde **F1** bütün ayarları açar; her satırın altında ne yaptığı yazar. Sayfalar:
+### The F1 menu
 
-| Sayfa | İçinde ne var |
+In the game, **F1** opens every setting; each row says under it what it does. Its pages:
+
+| Page | What is in it |
 |---|---|
-| GÖRÜNTÜ | Grafik profili, çözünürlük, DLSS, keskinlik, FPS sınırı |
-| AYDINLATMA | Işın izleme ve ortam ışığı |
-| BELLEK | Doku kalitesi ve ekran kartı belleği sınırı |
-| KARE ÜRETİMİ | Frame generation ve türü |
-| EKRAN VE BİLGİ | Ekran seçenekleri, FPS'i neyin sınırladığı (F2) |
-| İSTATİSTİK PANELİ | F3 ile açılan panelde nelerin görüneceği |
-| KONTROLLER | Klavye, fare ve oyun kolu |
-| ARAÇLAR | Shader hazırlama, önbelleği temizleme, kayıtlar, ayarları sıfırlama |
-| GELİŞMİŞ | Deneme amaçlı anahtarlar; ne yaptığını bilmiyorsan dokunma |
+| PICTURE | Graphics profile, resolution, DLSS, sharpening, FPS limit |
+| LIGHTING | Ray tracing and ambient light |
+| MEMORY | Texture quality and the video memory limit |
+| FRAME GENERATION | Frame generation and its type |
+| DISPLAY AND INFO | Display options, what limits the FPS (F2) |
+| STATS PANEL | What the panel opened with F3 shows |
+| CONTROLS | Keyboard, mouse and gamepad |
+| TOOLS | Preparing shaders, clearing the cache, saves, resetting the settings |
+| ADVANCED | Switches for tests; leave them alone unless you know what they do |
 
-Çoğu ayar oyunu yeniden başlatınca geçerli olur; menü bunu kendisi yapar. Seçtiğin bir ayarla oyun
-açılmıyorsa `JustCity.exe`'yi **Shift** basılıyken başlat: o açılış için çözünürlük, ışın izleme,
-frame generation ve doku kalitesi varsayılana döner, F1'den düzeltirsin.
+Most settings apply after a restart of the game, which the menu does itself. If the game does not
+start with a setting you chose, start `JustCity.exe` with **Shift** held: for that start the
+resolution, ray tracing, frame generation and texture quality are the defaults, and you can put it
+right in F1.
 
-Kodun içinde motor kendi adlarını korur (`darner-*` paketleri, `DARNER_*` anahtarları).
+Inside the code the engine keeps its own names (the `darner-*` crates, the `DARNER_*` switches).
 
-## FPS tahminleri
+## FPS estimates
 
-Açık dünyada, frame generation **kapalıyken**, Hızlı profil ve orta doku ile. Aralığın solu kalabalık
-yerler (şehir içi, yoğun trafik), sağı sakin yerlerdir. Frame generation 2x açıkken ekranda görünen
-FPS bunun yaklaşık 1,7 katıdır.
+In the open world, frame generation **off**, the Fast profile and medium textures. The left end of
+each range is a busy place (in the city, heavy traffic), the right end a quiet one. With frame
+generation 2x on, the FPS shown on screen is about 1.7 times this.
 
-| Ekran kartı | 1280x720 sahne, DLSS Kalite | 960x540 sahne, DLSS Performans |
+| Graphics card | 1280x720 scene, DLSS Quality | 960x540 scene, DLSS Performance |
 |---|---|---|
 | RTX 3050 | 16–25 | 19–32 |
 | RTX 2060 | 17–27 | 20–34 |
-| **RTX 4050 Laptop 6 GB (ölçüldü)** | **18–27** | **20–35** |
+| **RTX 4050 Laptop 6 GB (measured)** | **18–27** | **20–35** |
 | RTX 3060 | 19–31 | 22–38 |
 | RTX 4060 | 22–36 | 25–44 |
 | RTX 4070 | 25–42 | 27–49 |
 | RTX 4080 | 27–47 | 29–54 |
 
-**Yalnızca RTX 4050 Laptop satırı gerçek ölçümdür** (i5-13500H, 32 GB RAM, 2560x1440 ekran). Diğer
-satırlar başlatıcının yaptığı kaba tahmindir: kartın adından bir güç puanı çıkarır ve ölçülen
-bilgisayara oranlar; işlemci aynı sınıfta ve kart belleği yeterli sayılmıştır. Oyunda hızı çoğu
-zaman işlemci sınırladığı için güçlü kartlarda kazanç sınırlı kalır. Başlatıcı aynı tahmini senin
-donanımın ve seçtiğin ayarlar için gösterir. Kendi ölçtüğün değerleri bildirirsen tabloyu
-düzeltiriz.
+**Only the RTX 4050 Laptop row is a real measurement** (i5-13500H, 32 GB of RAM, a 2560x1440
+display). The other rows are the launcher's rough guess: it reads a score from the card's name and
+scales the measured PC by it, taking the processor to be of the same class and the card's memory to
+be enough. The processor limits the speed most of the time, so stronger cards gain little. The
+launcher shows the same guess for your own hardware and settings. Tell us what you measure and we
+will correct the table.
 
-## Kaynaktan derleme
+## Building from source
 
-[Rust](https://rustup.rs) (sürüm depoda sabitlenmiştir) ve "C++ ile masaüstü geliştirme" seçili
-Visual Studio Build Tools gerekir.
+You need [Rust](https://rustup.rs) (the toolchain is pinned in the repository) and the Visual Studio
+Build Tools with "Desktop development with C++".
 
 ```powershell
 git clone https://github.com/JustNowaa/JustCity.git
@@ -117,25 +121,22 @@ cd JustCity
 cargo build --locked --release -p darner
 ```
 
-Çıkan dosya `target\release\darner.exe`'dir; adını `JustCity.exe` yapıp oyun klasörüne koy.
+The result is `target\release\darner.exe`; rename it to `JustCity.exe` and put it into the game's
+folder.
 
-## Sorun bildirirken
+## Reporting a problem
 
-Ekran kartını, Windows sürümünü ve son oyun günlüğünü (`logs` klasöründeki en yeni
-`justcity-play-...log`) ekle. Günlükte kişisel yol adları olabilir, paylaşmadan önce bak.
+Say which graphics card and Windows version you have, and attach the newest play log
+(`justcity-play-...log` in the `logs` folder). The log can hold folder names of your PC; look
+through it before you share it.
 
-## Teşekkür ve lisans
+**Gray or low-quality textures that come right after a while:** make the Windows page file larger
+(16 to 24 GB). The game takes a lot of memory, and with a small page file textures arrive late.
 
-JustCity, TrustNo1 ve katkıda bulunanların **Darner** motoru üzerine kuruludur; asıl iş onlarındır.
-Bütün katkılar ve kullanılan projeler: [CREDITS.md](CREDITS.md).
+## Thanks and licence
 
-GPL-3.0-or-later: [LICENSE](LICENSE). JustCity'nin Darner'a göre değişiklikleri bu deponun commit
-geçmişindedir.
+JustCity stands on the **Darner** engine by TrustNo1 and its contributors; the real work is theirs.
+Every contribution and project used: [CREDITS.md](CREDITS.md).
 
----
-
-**English, in short:** JustCity is a modified version of the
-[Darner](https://git.gtahub.st/TrustNo1/Darner) engine (GPL-3.0-or-later), with a launcher (picture
-settings, a rough frame rate guess, preparing shaders and pipelines before play), Turkish menus and
-one tested set of starting settings. It contains no game files: you need your own legal copy of the
-title's Xbox Series folder.
+GPL-3.0-or-later: [LICENSE](LICENSE). What JustCity changes against Darner is in this repository's
+commit history.

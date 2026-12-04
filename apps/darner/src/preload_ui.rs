@@ -115,7 +115,8 @@ fn time_left(p: &Progress, now: Instant) -> Option<String> {
         return None;
     }
     let left = secs * (p.total - p.done) as f64 / p.done as f64;
-    Some(if left < 90.0 { "yaklaşık 1 dk kaldı".to_owned() } else { format!("yaklaşık {:.0} dk kaldı", left / 60.0) })
+    let minutes = if left < 90.0 { 1.0 } else { left / 60.0 };
+    Some(if crate::lang::turkish() { format!("yaklaşık {minutes:.0} dk kaldı") } else { format!("about {minutes:.0} min left") })
 }
 
 /// The lines of the window for `p`: the step, and the count under the bar.
@@ -123,12 +124,17 @@ fn lines(p: &Progress, now: Instant) -> (String, String) {
     if p.step == 0 {
         return ("Başlıyor".to_owned(), "Önceden yapılanlar okunuyor".to_owned());
     }
-    let step = format!("Adım {}/{}: {}", p.step, STEPS.len(), STEPS[p.step - 1]);
+    let turkish = crate::lang::turkish();
+    let step = format!("{} {}/{}: {}", if turkish { "Adım" } else { "Step" }, p.step, STEPS.len(), crate::lang::l(STEPS[p.step - 1]));
     if p.total == 0 {
         return (step, "Sayılıyor".to_owned());
     }
-    let what = if p.step == 1 { "dosya" } else { "pipeline" };
-    let mut count = format!("{} / {} {what}  (%{})", grouped(p.done), grouped(p.total), p.done * 100 / p.total);
+    let percent = p.done * 100 / p.total;
+    let mut count = if turkish {
+        format!("{} / {} {}  (%{percent})", grouped(p.done), grouped(p.total), if p.step == 1 { "dosya" } else { "pipeline" })
+    } else {
+        format!("{} / {} {}  ({percent}%)", grouped(p.done), grouped(p.total), if p.step == 1 { "files" } else { "pipelines" })
+    };
     if let Some(left) = time_left(p, now) {
         count.push_str("  ");
         count.push_str(&left);
@@ -277,7 +283,7 @@ pub(crate) mod window {
             let old = SelectObject(dc, font);
             SetTextColor(dc, colour);
             let mut r = rect(at);
-            let w = wide(what);
+            let w = wide(crate::lang::l(what));
             DrawTextW(dc, w.as_ptr(), -1, &mut r, format | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, old);
             DeleteObject(font);

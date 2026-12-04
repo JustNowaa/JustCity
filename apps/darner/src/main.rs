@@ -10,6 +10,7 @@ mod play;
 #[cfg(windows)]
 #[cfg(windows)]
 mod estimate;
+mod lang;
 #[cfg(windows)]
 mod launcher_ui;
 mod preload_ui;
@@ -681,6 +682,11 @@ fn main() -> Result<()> {
         let named_cache = std::env::var_os("DARNER_CACHE_DIR").is_some();
         let own_console = play::console_is_ours();
         let done = play::prepare(options).and_then(|ready| {
+            // JustCity: the language goes on to the F1 menu and to the preload (`lang`).
+            if std::env::var_os("DARNER_LANG").is_none_or(|v| v.is_empty()) {
+                // SAFETY: nothing of ours runs beside this thread yet.
+                unsafe { std::env::set_var("DARNER_LANG", lang::code()) };
+            }
             // Shaders of an earlier translator are never read again: deleted (and the preload makes them).
             play::clear_stale_shaders(named_cache);
             // Not clearing is said and the start goes on: the game makes what it finds missing.

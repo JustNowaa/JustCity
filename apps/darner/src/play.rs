@@ -869,6 +869,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_NATIVE_MOUSE",
         "DARNER_VEHICLE_AUTO_CENTER",
         "DARNER_IME_ENGLISH",
+        "DARNER_LANG",
         "DARNER_PROMPTS",
         "DARNER_GENERIC_PADS",
         "DARNER_DUALSENSE",

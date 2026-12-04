@@ -164,14 +164,15 @@ fn short_name(name: &str) -> String {
         out = out.replace(word, "");
     }
     let out = out.split(" @").next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
-    if out.is_empty() { "bilinmiyor".to_owned() } else { out }
+    if out.is_empty() { crate::lang::l("bilinmiyor").to_owned() } else { out }
 }
 
 /// What the window says of the guess: the big number, and the line under it.
 fn guess_lines(e: &Estimate) -> (String, String) {
     let big = format!("{} FPS", range(e.rendered));
     let under = match e.shown {
-        Some(shown) => format!("Frame generation ile ekranda: {}", range(shown)),
+        Some(shown) if crate::lang::turkish() => format!("Frame generation ile ekranda: {}", range(shown)),
+        Some(shown) => format!("On screen with frame generation: {}", range(shown)),
         None => "Frame generation kapalı".to_owned(),
     };
     (big, under)
@@ -244,9 +245,21 @@ mod pc {
     }
 }
 
+/// The TR/EN switch: the other language, saved as `DARNER_LANG` for this window, the preload's
+/// and the F1 menu.
+fn switch_language() {
+    let code = if crate::lang::turkish() { "en" } else { "tr" };
+    crate::lang::set(code);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = state.as_mut() else { return };
+    state.failed = crate::play::save_menu(&state.file, &[("DARNER_LANG", code)]).is_err();
+    state.menu.push(("DARNER_LANG".to_owned(), code.to_owned()));
+}
+
 /// Shows the launcher and returns the choice. Play when it cannot be shown.
 pub(crate) fn run() -> Choice {
     let Some(start) = crate::play::launcher_start() else { return Choice::Play };
+    crate::lang::set(saved(&start.menu, "DARNER_LANG"));
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
         file: start.file,
         menu: start.menu,
@@ -273,7 +286,7 @@ pub(crate) fn run() -> Choice {
 mod window {
     use super::{
         ASKING, CHOICE, CONSOLE, HOVER, Ordering, Prepared, RES, ROWS, S_RES, STATE, State, estimate, guess_lines, prepared_lines,
-        saved, short_name, step,
+        saved, short_name, step, switch_language,
     };
     use crate::preload_ui::window::{
         BACK, DIM, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_VCENTER, EDGE, GREEN, GREEN_HOT, INK, SOFT, TRACK, VK_RETURN, WHITE, fill,
@@ -326,7 +339,9 @@ mod window {
         (3, [RIGHT - 16 - 112, READY[3] - 50, RIGHT - 16, READY[3] - 16], "Hızlı hazırla"),
         (4, [SIDE + 16, READY[3] - 50, RIGHT - 16 - 112 - 10, READY[3] - 16], "Hazırla (önerilen)"),
     ];
-    /// The question's: prepare, play anyway, back.
+    /// The TR/EN switch, in the sky. 8 in `HOVER`.
+    const LANGUAGE: [i32; 4] = [RIGHT - 78, 10, RIGHT, 36];
+    /// The question's: prepare, back.
     const ANSWERS: [(u8, [i32; 4], &str); 2] = [
         (5, [ASK[0] + 28, ASK[3] - 66, ASK[0] + 300, ASK[3] - 24], "Hazırla ve oyna"),
         (7, [ASK[2] - 28 - 130, ASK[3] - 66, ASK[2] - 28, ASK[3] - 24], "Vazgeç"),
@@ -346,6 +361,9 @@ mod window {
         }
         if let Some((id, _, _)) = BUTTONS.iter().find(|(_, at, _)| inside(rect(*at))) {
             return *id;
+        }
+        if inside(rect(LANGUAGE)) {
+            return 8;
         }
         for row in 0..ROWS.len() {
             let r = rect(value_box(row));
@@ -391,7 +409,7 @@ mod window {
             let old = SelectObject(dc, font);
             SetTextColor(dc, colour);
             let mut r = rect(at);
-            let w = wide(what);
+            let w = wide(crate::lang::l(what));
             DrawTextW(dc, w.as_ptr(), -1, &mut r, DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(dc, old);
             DeleteObject(font);
@@ -504,14 +522,26 @@ mod window {
     /// `dc` is a device context to draw into.
     unsafe fn ask(dc: HDC, state: &State, hover: u8) {
         // Not prepared, the game does not start from here: what to do is said, and one button does it.
+        let t = crate::lang::t;
         let why = if state.prepared == Prepared::No {
-            "Hazırlamadan girersen görüntü gelmez ya da oyun sürekli takılır. Bu yüzden oyun önce hazırlanır:"
+            t(
+                "Hazırlamadan girersen görüntü gelmez ya da oyun sürekli takılır. Bu yüzden oyun önce hazırlanır:",
+                "Unprepared, the game shows no picture or stutters all the time. So it is prepared first:",
+            )
         } else {
-            "Oyun bu bilgisayarda bir kere açıldı; artık tam hazırlık yapılabilir. Yapılmazsa oyun takılır:"
+            t(
+                "Oyun bu bilgisayarda bir kere açıldı; artık tam hazırlık yapılabilir. Yapılmazsa oyun takılır:",
+                "The game has run once on this PC; it can be prepared in full now. Without it the game stutters:",
+            )
         };
-        let steps = "1.  Aşağıdaki \"Hazırla ve oyna\" butonuna bas.\n\
-                     2.  Açılan pencerede çubuk dolana kadar bekle. Bir kere yapılır, uzun sürebilir; bilgisayarı kapatma.\n\
-                     3.  Bitince oyun kendiliğinden açılır. Sonraki açılışlarda OYNA doğrudan başlatır.";
+        let steps = t(
+            "1.  Aşağıdaki \"Hazırla ve oyna\" butonuna bas.\n\
+             2.  Açılan pencerede çubuk dolana kadar bekle. Bir kere yapılır, uzun sürebilir; bilgisayarı kapatma.\n\
+             3.  Bitince oyun kendiliğinden açılır. Sonraki açılışlarda OYNA doğrudan başlatır.",
+            "1.  Press \"Prepare and play\" below.\n\
+             2.  Wait until the bar in the window that opens is full. It is done once and can take long; leave the PC on.\n\
+             3.  The game starts by itself when it is done. After that PLAY starts it at once.",
+        );
         unsafe {
             round(dc, [ASK[0] - 3, ASK[1] - 3, ASK[2] + 3, ASK[3] + 3], 20, BACK, BACK);
             round(dc, ASK, 18, PANEL, PINK);
@@ -557,6 +587,12 @@ mod window {
             } else {
                 text(dc, "Değişiklikler anında kaydedilir. Daha fazla ayar: oyunda F1.", [LEFT, under, VALUE.1, under + 20], 12, 400, DIM, DT_LEFT);
             }
+            // The language switch: the one in use is bright.
+            let turkish = crate::lang::turkish();
+            round(dc, LANGUAGE, 12, PANEL, if !asking && hover == 8 { PINK } else { EDGE });
+            let middle = (LANGUAGE[0] + LANGUAGE[2]) / 2;
+            text(dc, "TR", [LANGUAGE[0], LANGUAGE[1], middle, LANGUAGE[3]], 13, 700, if turkish { WHITE } else { DIM }, DT_CENTER | DT_VCENTER);
+            text(dc, "EN", [middle, LANGUAGE[1], LANGUAGE[2], LANGUAGE[3]], 13, 700, if turkish { DIM } else { WHITE }, DT_CENTER | DT_VCENTER);
             guess(dc, state);
             ready(dc, state, if asking { 0 } else { hover });
             for (id, at, label) in BUTTONS.iter().filter(|(id, _, _)| *id < 3) {
@@ -631,6 +667,10 @@ mod window {
                         button @ 2..=4 => choose(button),
                         5 => choose(4),
                         7 => back(),
+                        8 => {
+                            switch_language();
+                            redraw();
+                        }
                         arrow => {
                             let arrow = usize::from(arrow - 10);
                             step(arrow / 2, if arrow % 2 == 1 { 1 } else { -1 });
