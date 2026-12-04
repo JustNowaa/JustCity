@@ -983,7 +983,17 @@ pub(crate) fn casting_support() -> (bool, bool) {
 #[cfg(windows)]
 pub(crate) fn alias_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_ALIAS_SHARE").is_some_and(|v| v == "1")) && casting_support().1
+    // JustCity: not on AMD cards. An RX 6700 XT reports relaxed format casting, and its driver
+    // removed the device (DXGI_ERROR_INVALID_CALL) at frame 5 of two runs, each right after the
+    // first shared copy; with DARNER_ALIAS_SHARE=0 the same PC ran 38,000 frames (2026-12-05).
+    // `DARNER_ALIAS_SHARE=amd` asks for it there all the same.
+    static GIVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_ALIAS_SHARE").is_some_and(|v| v == "1" || v == "amd"))
+        && casting_support().1
+        && *GIVEN.get_or_init(|| {
+            std::env::var_os("DARNER_ALIAS_SHARE").is_some_and(|v| v == "amd")
+                || !crate::host::host().is_some_and(|host| crate::indirect::amd(&host.device))
+        })
 }
 
 /// The formats of 32 bits a texel that a host texture shaders write in one
