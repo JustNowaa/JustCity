@@ -224,6 +224,43 @@ pub(crate) fn read(shadow: &Arc<Shadow>, address: u64, len: u64, kind: Kind) {
     }
 }
 
+/// Once a frame (the host's present): [`frame_end`] and then the hot pages' look
+/// (`crate::hotpages::sweep`, which reads what it counted), on a thread of their own
+/// (`DARNER_READS_ASIDE=0`: at the present, on the thread that serves the line, as before; Nowa).
+///
+/// Why: the two were 2.4 % of that thread's time (about 0.9 ms a frame folding some 20,000 pages'
+/// marks, and every thirtieth frame the look over every tile of every window), and that thread is
+/// the one the frame waits for: with every compute pass left out it still worked 27.5 of a
+/// frame's 29 ms on an RTX 4050 6 GB. Nothing of a frame waits for these counts: marks are made
+/// by the threads that translate lists while this runs, as they were before, and the look's
+/// moves are taken by the next send under the copies' own locks.
+pub(crate) fn frame_end_aside(frame: u64) {
+    if !on() && !crate::hotpages::on() {
+        return;
+    }
+    static ASIDE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<u64>>> = std::sync::OnceLock::new();
+    let aside = ASIDE.get_or_init(|| {
+        if !crate::toggled!("DARNER_READS_ASIDE") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<u64>();
+        std::thread::Builder::new()
+            .name("darner-reads".into())
+            .spawn(move || {
+                for frame in rx {
+                    frame_end(frame);
+                    crate::hotpages::sweep(frame);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if aside.as_ref().is_none_or(|tx| tx.send(frame).is_err()) {
+        frame_end(frame);
+        crate::hotpages::sweep(frame);
+    }
+}
+
 /// Once a frame (the host's present): the frame's marks are counted, by where the pages read lie;
 /// every [`EVERY`] frames the report.
 pub(crate) fn frame_end(frame: u64) {

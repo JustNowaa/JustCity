@@ -18334,9 +18334,8 @@ impl Meter {
         crate::shadow::page_report(crate::frame::current());
         crate::shadow::paged_sweep(crate::frame::current());
         // `DARNER_WINDOW_READS=1` / `DARNER_PAGE_BUFFERS=4`: the frame's window reads, then the
-        // hot pages' look (which reads them).
-        crate::winreads::frame_end(crate::frame::current());
-        crate::hotpages::sweep(crate::frame::current());
+        // hot pages' look (which reads them), both on a thread of their own.
+        crate::winreads::frame_end_aside(crate::frame::current());
         if crate::alias_rt::on() {
             crate::alias_rt::report(crate::frame::current());
         }
