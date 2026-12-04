@@ -123,8 +123,8 @@ use windows::core::Interface;
 pub(crate) const TILE: u64 = 64 << 10;
 
 /// Tiles in one heap of the pool (64 MiB).
-const HEAP_TILES: u32 = 1024;
-const HEAP_BYTES: u64 = HEAP_TILES as u64 * TILE;
+pub(crate) const HEAP_TILES: u32 = 1024;
+pub(crate) const HEAP_BYTES: u64 = HEAP_TILES as u64 * TILE;
 
 /// Now, or since the start:
 /// 0 such buffers alive; 1 the bytes they would take whole; 2 the bytes of
@@ -300,6 +300,16 @@ pub(crate) fn measured() -> bool {
     *ON.get_or_init(|| mode() != 0 || crate::asked_for!("DARNER_PAGE_BUFFERS_MEASURE") || crate::pagemap::on())
 }
 
+/// Whether copies are measured tile by tile ([`Seen`]): asked for by name
+/// (`DARNER_PAGE_BUFFERS_MEASURE=1`) or with `DARNER_PAGE_MAP=1`. Nowa: no longer with the page
+/// buffers alone, which every play run has. The measurement reads every tile of a send that
+/// was all zeros so far, whole, at every send, for a line of the report: 3.4 % of the
+/// submitting thread's samples in play (the dorm, 2026-12-04, `DARNER_PROFILE=1`).
+fn scanned() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("DARNER_PAGE_BUFFERS_MEASURE") || crate::pagemap::on())
+}
+
 /// Measurement only: of a copy with two sides, which 64 KiB tiles of its
 /// buffer ever went up holding something other than zeros, and which a
 /// list was ever declared to write on the card. What a buffer held page by
@@ -312,9 +322,9 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
-    /// For a copy of `size` bytes, if copies are measured.
+    /// For a copy of `size` bytes, if copies are measured tile by tile ([`scanned`]).
     pub(crate) fn new(size: u64) -> Option<Seen> {
-        if !measured() || size == 0 {
+        if !scanned() || size == 0 {
             return None;
         }
         let tiles = size.div_ceil(TILE) as u32;
@@ -391,6 +401,10 @@ struct Heap {
     /// heap and mapped once. Tile `k` of the heap is at `cpu + k * TILE`.
     cpu: usize,
     _placed: Option<ID3D12Resource>,
+    /// Mode 4, a heap on the card that is being emptied to give its memory back
+    /// (`crate::hotpages`, [`card_heaps_close`]): it gives no tile, and goes back when its last
+    /// tile is free, as any heap ([`give_back`]).
+    closing: bool,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
@@ -507,13 +521,40 @@ fn card_room() -> bool {
 /// heaps there, and a heap's more while there is room for one ([`card_room`]).
 /// For moving tiles from the PC's memory ([`Paged::want_card`]).
 pub(crate) fn card_tiles_free() -> u32 {
-    let free = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().filter(|h| h.card).map(Heap::free_tiles).sum::<u32>();
+    let free = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().filter(|h| h.card && !h.closing).map(Heap::free_tiles).sum::<u32>();
     free + if card_room() { HEAP_TILES } else { 0 }
 }
 
 /// The free tiles of the pool's heaps on the card now (`crate::hotpages`' room).
 pub(crate) fn card_tiles_spare() -> u32 {
-    POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().filter(|h| h.card).map(Heap::free_tiles).sum::<u32>()
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().filter(|h| h.card && !h.closing).map(Heap::free_tiles).sum::<u32>()
+}
+
+/// Mode 4 (`crate::hotpages`): the pool's heaps on the card now, each one's place, free tiles and
+/// whether it is closing.
+pub(crate) fn card_heaps_now() -> Vec<(usize, u32, bool)> {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.iter().enumerate().filter_map(|(place, h)| h.as_ref().filter(|h| h.card).map(|h| (place, h.free_tiles(), h.closing))).collect()
+}
+
+/// Mode 4 (`crate::hotpages`): the card's heaps at `places` give no tile from now (`closing`), or
+/// give tiles again. A closing heap goes back when its last tile is free; one with every tile
+/// free already goes back here, unless it is the card's only one.
+pub(crate) fn card_heaps_close(places: &[usize], closing: bool) {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for &place in places {
+        let Some(Some(h)) = pool.get_mut(place) else {
+            continue;
+        };
+        if !h.card {
+            continue;
+        }
+        h.closing = closing;
+        if closing && h.free_tiles() == HEAP_TILES && pool.iter().flatten().filter(|o| o.card).count() > 1 {
+            pool[place] = None;
+            STATS[4].fetch_sub(HEAP_BYTES, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The bytes of the pool's heaps on the card (`crate::shadow` `card_room_kept`).
@@ -574,7 +615,7 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
             Some((placed, cpu)) => (Some(placed), cpu as usize),
             None => (None, 0),
         };
-        let heap = Heap { heap, free: vec![(0, HEAP_TILES)], card, cpu, _placed: placed };
+        let heap = Heap { heap, free: vec![(0, HEAP_TILES)], card, cpu, _placed: placed, closing: false };
         Some(match pool.iter().position(Option::is_none) {
             Some(place) => {
                 pool[place] = Some(heap);
@@ -609,7 +650,7 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
             0 | 2 => {
                 let card = stage == 0;
                 for at in 0..pool.len() {
-                    if let Some(h) = pool[at].as_mut().filter(|h| h.card == card && (place != Where::Direct || h.cpu != 0)) {
+                    if let Some(h) = pool[at].as_mut().filter(|h| h.card == card && !h.closing && (place != Where::Direct || h.cpu != 0)) {
                         cut(h, at, &mut left, &mut runs);
                     }
                 }
@@ -1669,8 +1710,9 @@ impl Paged {
     }
 
     /// Mode 4, a buffer written straight into: per tile, whether it has memory the CPU writes
-    /// and whether it is hot. `None` for other buffers.
-    pub(crate) fn hot_view(&self) -> Option<Vec<(bool, bool)>> {
+    /// and, while it is hot, the heap of the pool (its place) its tile on the card is in. `None`
+    /// for other buffers.
+    pub(crate) fn hot_view(&self) -> Option<Vec<(bool, Option<usize>)>> {
         if self.wrote.is_empty() || !self.is_direct() {
             return None;
         }
@@ -1678,7 +1720,7 @@ impl Paged {
         if state.hot.is_empty() {
             return None;
         }
-        Some((0..self.tiles as usize).map(|t| (state.cpu[t] != 0, state.hot[t] != NOWHERE)).collect())
+        Some((0..self.tiles as usize).map(|t| (state.cpu[t] != 0, (state.hot[t] != NOWHERE).then(|| unpack(state.hot[t]).0))).collect())
     }
 
     /// Mode 4: the bytes the CPU wrote into tile `tile` since the last call (taken).

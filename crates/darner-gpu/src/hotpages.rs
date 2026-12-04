@@ -12,8 +12,19 @@
 //! `DARNER_HOT_PAGES_MB`, 1024), with hysteresis ([`select`]): a page goes to the card when it
 //! is read at least `DARNER_HOT_PAGES_MIN_KB` (16) a frame and stays while it is read half that;
 //! a page waiting takes a hot page's place only when it is read twice as much. When the texture
-//! queue says it has no room, or the card's use passes the line, the coldest hot pages go back
-//! first: textures are never left waiting for these.
+//! queue says it has no room, the coldest hot pages go back first: textures are never left
+//! waiting for these.
+//!
+//! The room follows the card by whole heaps of the pool (64 MiB, [`heaps_off`]; Nowa). The
+//! card's memory is held by heaps, not by tiles: pages let go one here, one there leave every
+//! heap in use and the card as full as before, so a look that sheds the coldest pages for being
+//! over the line sheds again at the next look, and again (seen on a 6 GB card: 390 MB of hot
+//! pages gone and back twice a minute for a budget that moved by 40 MB, with 700 MB a frame read
+//! over the bus meanwhile). So: the line is taken from the mean budget of the last looks
+//! ([`steady`]: the system's budget moves by tens of MB from one reading to the next); past it,
+//! the heaps whose pages are read least are closed ([`victims`]) and all their pages go back, so
+//! that the heap itself goes; under it by a heap and [`SLACK`] or more, heaps may be made; between, the pages
+//! keep the heaps there are.
 //!
 //! A hot page keeps its tile in the PC's memory as the CPU's side: the CPU goes on writing title
 //! bytes there, and what it writes is sent (copied on the card's queue from that tile to the
@@ -22,10 +33,10 @@
 //! buffer's tile mapping put on the queue ahead of that list (`Paged::map`); a tile on the card
 //! that is let go waits for the submissions in the air before it goes back to the pool.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::pagebuf::{HOT, TILE};
+use crate::pagebuf::{HEAP_BYTES, HEAP_TILES, HOT, TILE};
 
 /// Whether hot pages are on: [`crate::pagebuf::four`].
 pub(crate) fn on() -> bool {
@@ -50,10 +61,10 @@ fn cap() -> u64 {
 }
 
 /// What the card's use stays under the budget by (`DARNER_HOT_PAGES_HEADROOM_MB`; 500, on a
-/// small card 50: its budget is planned under the system's already, `DARNER_SMALL_CARD_HEADROOM_MB`).
+/// small card 16: its budget is planned under the system's already, `DARNER_SMALL_CARD_HEADROOM_MB`).
 fn headroom() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_HEADROOM_MB", if crate::host::small_card() { 50 } else { 500 }) << 20)
+    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_HEADROOM_MB", if crate::host::small_card() { 16 } else { 500 }) << 20)
 }
 
 /// Bytes a frame a page must be read to go to the card (`DARNER_HOT_PAGES_MIN_KB`; 16).
@@ -198,9 +209,65 @@ fn textures_wait(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+/// The looks whose budgets [`steady`] keeps.
+const LOOKS: usize = 32;
+
+/// The budgets of the last [`LOOKS`] looks.
+static BUDGETS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The mean of the budgets of the last [`LOOKS`] looks, `budget` among them. (Not the lowest:
+/// that kept 100 to 150 MB of the card empty, a tenth of the pages read; a budget that reads
+/// 45 MB under the mean for a moment is still far over the card's use, which is planned under
+/// the system's budget. Not the middle one: the readings come in steps of 16 to 49 MB, and the
+/// middle one of two steps read as often jumps from one to the other, a heap's worth nearly.)
+fn steady(budget: u64) -> u64 {
+    let mut last = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if last.len() >= LOOKS {
+        last.remove(0);
+    }
+    last.push(budget);
+    last.iter().sum::<u64>() / last.len() as u64
+}
+
+/// What the card's use stays under the line by after a heap was made: a heap is made only with
+/// this much room over its own size, so that the line may come down by as much without a heap
+/// having to go again.
+const SLACK: u64 = 24 << 20;
+
+/// How far the card's use is from the line (`budget` less `headroom`), in heaps of the pool:
+/// the heaps it is over by (rounded up: what has to go for the use to come under), and the heaps
+/// it is under by (rounded down: what may be made and still be under).
+pub(crate) fn heaps_off(budget: u64, used: u64, headroom: u64) -> (u64, u64) {
+    let line = budget.saturating_sub(headroom);
+    if used > line { ((used - line).div_ceil(HEAP_BYTES), 0) } else { (0, (line - used) / HEAP_BYTES) }
+}
+
+/// The heaps to close, at most `most`: of the card's open heaps (`heaps`: place, free tiles,
+/// closing), first those with no tile but hot pages' and free ones (a heap with other tiles does
+/// not go back whatever leaves it), and of them the ones whose pages are read least (`pages`
+/// with the heap each hot one is in, `heap_of`). One open heap always stays.
+pub(crate) fn victims(heaps: &[(usize, u32, bool)], pages: &[Candidate], heap_of: &[Option<usize>], most: usize) -> Vec<usize> {
+    // (place, free tiles, hot pages, their scores' sum)
+    let mut open: Vec<(usize, u32, u32, f64)> = heaps.iter().filter(|h| !h.2).map(|&(place, free, _)| (place, free, 0, 0.0)).collect();
+    for (page, at) in pages.iter().zip(heap_of) {
+        if let Some(o) = at.and_then(|place| open.iter_mut().find(|o| o.0 == place)) {
+            o.2 += 1;
+            o.3 += page.score.max(0.0);
+        }
+    }
+    let others = |o: &(usize, u32, u32, f64)| HEAP_TILES.saturating_sub(o.1 + o.2);
+    open.sort_by(|a, b| others(a).cmp(&others(b)).then(a.3.total_cmp(&b.3)).then(a.0.cmp(&b.0)));
+    let most = most.min(open.len().saturating_sub(1));
+    open.iter().take(most).map(|o| o.0).collect()
+}
+
+/// The frame from which heaps may be closed again: a closed heap's memory is the system's a
+/// moment after its last tile is free, and the card's use says so only then.
+static SETTLE: AtomicU64 = AtomicU64::new(0);
+
 /// What the last look found, for [`report`]: hot pages it wanted, room (tiles), whether textures
-/// waited, candidates, pages asked to move in and out.
-static LOOK: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+/// waited, candidates, pages asked to move in and out, heaps closing, the line (MB).
+static LOOK: Mutex<[u64; 8]> = Mutex::new([0; 8]);
 
 /// Once a frame (the host's present): every [`every`] frames, the look.
 pub(crate) fn sweep(frame: u64) {
@@ -211,21 +278,21 @@ pub(crate) fn sweep(frame: u64) {
     let memory = crate::host::host().and_then(|h| h.video_memory());
     let wait = textures_wait(memory) && !first();
     let hot_now = HOT[0].load(Ordering::Relaxed);
-    let spare = u64::from(crate::pagebuf::card_tiles_spare());
-    let room = room_tiles(hot_now, spare, memory, wait, cap(), headroom(), shed());
-    HEAPS.store(!wait && memory.is_none_or(|[budget, used, ..]| used + (64 << 20) <= budget.saturating_sub(headroom())), Ordering::Relaxed);
     // Every page of the windows written straight in that has memory: its score.
     let windows: Vec<(Arc<crate::shadow::Shadow>, Arc<crate::pagebuf::Paged>)> = crate::shadow::direct_windows();
     let mut pages: Vec<Candidate> = Vec::new();
     let mut which: Vec<(usize, u32)> = Vec::new();
+    // The heap of the pool each hot one's tile on the card is in.
+    let mut heap_of: Vec<Option<usize>> = Vec::new();
     let (min_in, cost) = (min_read(), write_cost());
     for (w, (shadow, paged)) in windows.iter().enumerate() {
         let Some(view) = paged.hot_view() else {
             continue;
         };
         let reads = shadow.window_reads_now();
-        for (tile, &(has, hot)) in view.iter().enumerate() {
+        for (tile, &(has, heap)) in view.iter().enumerate() {
             let tile = tile as u32;
+            let hot = heap.is_some();
             let read = f64::from(reads.map_or(0, |r| r.take_since(tile))) / frames;
             let wrote = f64::from(paged.take_wrote(tile)) / frames;
             let Some(heat) = paged.heat(tile) else {
@@ -243,11 +310,68 @@ pub(crate) fn sweep(frame: u64) {
             if has && (hot || score >= min_in) {
                 pages.push(Candidate { score, hot });
                 which.push((w, tile));
+                heap_of.push(heap);
             }
         }
     }
-    let (ins, outs) = select(&pages, usize::try_from(room).unwrap_or(usize::MAX), min_in, KEEP, SWAP, most_moves());
-    *LOOK.lock().unwrap_or_else(|e| e.into_inner()) = [hot_now, room, u64::from(wait), pages.len() as u64, ins.len() as u64, outs.len() as u64];
+    // The room, by whole heaps; `leaves`: the pages of heaps that close, which go back whatever
+    // their score (they wait as any page from the next look).
+    let mut leaves = vec![false; pages.len()];
+    let (mut closing, mut line) = (0u64, 0u64);
+    let room = match memory {
+        Some([budget, used, ..]) if !wait => {
+            let budget = steady(budget);
+            line = budget.saturating_sub(headroom());
+            let (over, _) = heaps_off(budget, used, headroom());
+            let (_, under) = heaps_off(budget, used + SLACK, headroom());
+            let heaps = crate::pagebuf::card_heaps_now();
+            let mut closed: Vec<usize> = heaps.iter().filter(|h| h.2).map(|h| h.0).collect();
+            if over == 0 {
+                // Under the line: the heaps that were closing give tiles again.
+                if !closed.is_empty() {
+                    crate::pagebuf::card_heaps_close(&closed, false);
+                }
+                HEAPS.store(under >= 1, Ordering::Relaxed);
+                let spare: u64 = heaps.iter().map(|h| u64::from(h.1)).sum();
+                hot_now + spare + under.saturating_mul(u64::from(HEAP_TILES))
+            } else {
+                HEAPS.store(false, Ordering::Relaxed);
+                let more = usize::try_from(over).unwrap_or(usize::MAX).saturating_sub(closed.len());
+                if more > 0 && frame >= SETTLE.load(Ordering::Relaxed) {
+                    let new = victims(&heaps, &pages, &heap_of, more);
+                    if !new.is_empty() {
+                        crate::pagebuf::card_heaps_close(&new, true);
+                        SETTLE.store(frame + 2 * every(), Ordering::Relaxed);
+                        closed.extend(new);
+                    }
+                }
+                closing = closed.len() as u64;
+                let mut gone = 0u64;
+                for (leave, at) in leaves.iter_mut().zip(&heap_of) {
+                    if at.is_some_and(|place| closed.contains(&place)) {
+                        *leave = true;
+                        gone += 1;
+                    }
+                }
+                let spare: u64 = heaps.iter().filter(|h| !closed.contains(&h.0)).map(|h| u64::from(h.1)).sum();
+                hot_now.saturating_sub(gone) + spare
+            }
+        }
+        _ => {
+            HEAPS.store(!wait, Ordering::Relaxed);
+            let spare = u64::from(crate::pagebuf::card_tiles_spare());
+            room_tiles(hot_now, spare, memory, wait, cap(), headroom(), shed())
+        }
+    };
+    let room = room.min(cap() / TILE);
+    let kept: Vec<usize> = (0..pages.len()).filter(|&i| !leaves[i]).collect();
+    let list: Vec<Candidate> = kept.iter().map(|&i| pages[i]).collect();
+    let (ins, outs) = select(&list, usize::try_from(room).unwrap_or(usize::MAX), min_in, KEEP, SWAP, most_moves());
+    let ins: Vec<usize> = ins.into_iter().map(|i| kept[i]).collect();
+    let mut outs: Vec<usize> = outs.into_iter().map(|i| kept[i]).collect();
+    outs.extend((0..pages.len()).filter(|&i| leaves[i]));
+    *LOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+        [hot_now, room, u64::from(wait), pages.len() as u64, ins.len() as u64, outs.len() as u64, closing, line >> 20];
     // By window, asked of each, and the window put on the next take's list.
     let mut by: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
     let mut put = |i: usize, hot: bool| {
@@ -298,7 +422,7 @@ pub(crate) fn report(frames: f64, hot_read: u64, pc_read: u64, card_read: u64) {
          a frame: read from the card {:.1} MB (hot pages {:.1} MB), from the PC's memory {:.1} MB; sent for hot pages {:.2} MB \
          ({:.2} MB of CPU writes + {:.2} MB of pages moved whole); moved to the card {} and back {} over {frames:.0} frames ({} found no room); \
          card time saved about {saved:.2} ms a frame (hot reads at 6.4 GB/s; less the sends {:.2} ms); the last look: {} hot, room {} tiles, \
-         textures waiting {}, {} candidates, {} in, {} out",
+         textures waiting {}, {} candidates, {} in, {} out, {} heaps closing, the line at {} MB",
         mb(now[0] * TILE),
         now[0],
         cap() >> 20,
@@ -319,6 +443,8 @@ pub(crate) fn report(frames: f64, hot_read: u64, pc_read: u64, card_read: u64) {
         look[3],
         look[4],
         look[5],
+        look[6],
+        look[7],
     );
 }
 
@@ -397,5 +523,31 @@ mod tests {
         // The texture queue waits: the shed step fewer, wherever the line is.
         assert_eq!(room_tiles(2000, 0, memory(10_800, 5_000), true, cap, headroom, shed), 976);
         assert_eq!(room_tiles(500, 0, memory(10_800, 5_000), true, cap, headroom, shed), 0);
+    }
+
+    #[test]
+    fn the_card_is_over_or_under_the_line_by_whole_heaps() {
+        const MB: u64 = 1 << 20;
+        // The line at 4,750: 4,740 used is under it by no whole heap, 4,686 by one, 4,600 by two.
+        assert_eq!(heaps_off(4_800 * MB, 4_740 * MB, 50 * MB), (0, 0));
+        assert_eq!(heaps_off(4_800 * MB, 4_686 * MB, 50 * MB), (0, 1));
+        assert_eq!(heaps_off(4_800 * MB, 4_600 * MB, 50 * MB), (0, 2));
+        // 1 MB over it: one heap has to go; 65 MB over: two.
+        assert_eq!(heaps_off(4_800 * MB, 4_751 * MB, 50 * MB), (1, 0));
+        assert_eq!(heaps_off(4_800 * MB, 4_815 * MB, 50 * MB), (2, 0));
+    }
+
+    #[test]
+    fn the_heap_whose_pages_are_read_least_closes_and_one_always_stays() {
+        // Heap 3: two hot pages read 10 and 20, the rest free; heap 5: two read 5 and 6, the
+        // rest free; heap 7 has tiles that are neither (2 free, 1 hot of 1,024); heap 9 closes already.
+        let heaps = [(3, HEAP_TILES - 2, false), (5, HEAP_TILES - 2, false), (7, 2, false), (9, 0, true)];
+        let pages = [c(10.0, true), c(20.0, true), c(5.0, true), c(6.0, true), c(1.0, true), c(99.0, false)];
+        let heap_of = [Some(3), Some(3), Some(5), Some(5), Some(7), None];
+        assert_eq!(victims(&heaps, &pages, &heap_of, 1), vec![5]);
+        assert_eq!(victims(&heaps, &pages, &heap_of, 2), vec![5, 3]);
+        // One open heap stays, whatever is asked.
+        assert_eq!(victims(&heaps, &pages, &heap_of, 9), vec![5, 3]);
+        assert!(victims(&heaps[..1], &pages, &heap_of, 1).is_empty());
     }
 }
