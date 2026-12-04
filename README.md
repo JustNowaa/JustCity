@@ -34,7 +34,8 @@ Destek olmak istersen: <https://buymeacoffee.com/justnowaaac>
 
 ## Kurulum
 
-1. `JustCity.exe`'yi bu deponun **Releases** sayfasından indir (ya da aşağıdaki gibi kaynaktan derle).
+1. [Releases](https://github.com/JustNowaa/JustCity/releases/latest) sayfasından en yeni zip'i indir
+   ve içinden `JustCity.exe`'yi çıkar (ya da aşağıdaki gibi kaynaktan derle).
 2. Dosyayı oyun klasörüne, `game_scarlett_master.exe`'nin yanına koy.
    Başka bir klasörde tutmak istersen yanına `oyun-yolu.txt` adlı bir dosya aç ve ilk satırına
    `game_scarlett_master.exe`'nin tam yolunu yaz.
