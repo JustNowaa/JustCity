@@ -1110,16 +1110,64 @@ pub(crate) fn park_card_target() -> u64 {
     // blocks at nine tenths the card stood past its line, no page ever went to it, and every
     // window was read over the bus. RTX 4050 Laptop 6 GB, the dorm, 2026-12-04, the card's time
     // in the title's lists: 38.4 ms at nine tenths, 31.1 at 3100 MB, 29.6 at 2500 MB.
-    let percent = if own.is_none() && given.is_none() && crate::host::small_card() { percent.min(SMALL_CARD_PARK_PERCENT) } else { percent };
+    // JustCity: taken together with what frame generation takes, not one after the other
+    // ([`small_card_park_target`]).
+    let small = own.is_none() && given.is_none() && crate::host::small_card();
     // `DARNER_TEX_PARK_LESS_MB`: what comes onto the card after the textures placed while
     // the world loads, taken off as megabytes. It is the same on every card (render targets,
     // copies of title buffers and frame generation came to 2.3 GB at 1440p), so a share of
     // the budget left a 12 GB card too little and a 16 GB card more than it needed.
-    park_target_less_kept(park_target_with(CARD_BUDGET.load(Ordering::Relaxed), limit, given, percent), PARK_LESS.load(Ordering::Relaxed))
+    let budget = CARD_BUDGET.load(Ordering::Relaxed);
+    let full = park_target_less_kept(park_target_with(budget, limit, given, percent), PARK_LESS.load(Ordering::Relaxed));
+    if small { small_card_park_target(budget, full) } else { full }
 }
 
 /// The park's share of the budget on a small card ([`park_card_target`]): 2500 of about 4850 MB.
 const SMALL_CARD_PARK_PERCENT: u64 = 52;
+/// What that share leaves on the measured 6 GB card for the hot pages, the render targets and
+/// the card's copies of title buffers, in bytes: as much is left on a larger small card.
+const SMALL_CARD_PARK_LEAVES: u64 = 2350 << 20;
+
+/// JustCity: the park's target on a small card with a budget of `budget` bytes, `full` being
+/// the target of a card that is not small (with `DARNER_TEX_PARK_LESS_MB` taken off).
+///
+/// About half the budget on a 6 GB card as before, and on an 8 GB card the budget less what
+/// that half leaves on the 6 GB one, not half again: the other things on the card are the
+/// same size on both, and half left an 8 GB card 3.7 GB of textures on a budget of 7.2. Never
+/// over `full`: frame generation's megabytes were taken off the half before (2.5 GB less 2.3
+/// was the floor of 1 GB on the 6 GB card, 1.4 GB on an RTX 4060 8 GB, whose textures stayed
+/// gray or small for a long while, 2026-12-04), where the half had made that room already.
+fn small_card_park_target(budget: u64, full: u64) -> u64 {
+    if budget == 0 {
+        return full;
+    }
+    let half = budget / 100 * SMALL_CARD_PARK_PERCENT;
+    half.max(budget.saturating_sub(SMALL_CARD_PARK_LEAVES)).min(full).max(1024 << 20)
+}
+
+#[cfg(test)]
+mod small_card_park_tests {
+    use super::{park_target_less_kept, park_target_with, small_card_park_target};
+    const MB: u64 = 1 << 20;
+
+    fn target(budget_mb: u64, percent: u64, less_mb: u64) -> u64 {
+        let full = park_target_less_kept(park_target_with(budget_mb * MB, None, None, percent), less_mb * MB);
+        small_card_park_target(budget_mb * MB, full) / MB
+    }
+
+    #[test]
+    fn a_small_card_keeps_room_once_not_twice() {
+        // RTX 4050 Laptop 6 GB, frame generation off: about half, as measured.
+        assert_eq!(target(4850, 90, 0), 2522);
+        // The same with frame generation on from the start: what it leaves, not the 1 GB floor.
+        assert_eq!(target(4850, 80, 2300), 1580);
+        // An 8 GB card: the budget less what the 6 GB card keeps free, and less with frame generation.
+        assert_eq!(target(7200, 90, 0), 4850);
+        assert_eq!(target(7200, 80, 2300), 3460);
+        // No budget read: as a card that is not small.
+        assert_eq!(small_card_park_target(0, 3000 * MB), 3000 * MB);
+    }
+}
 
 /// `DARNER_TEX_PARK_LESS_MB`, in bytes ([`park_card_target`]).
 static PARK_LESS: AtomicU64 = AtomicU64::new(0);
