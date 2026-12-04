@@ -82,6 +82,29 @@ frame generation ve doku kalitesi varsayılana döner, F1'den düzeltirsin.
 
 Kodun içinde motor kendi adlarını korur (`darner-*` paketleri, `DARNER_*` anahtarları).
 
+## FPS tahminleri
+
+Açık dünyada, frame generation **kapalıyken**, Hızlı profil ve orta doku ile. Aralığın solu kalabalık
+yerler (şehir içi, yoğun trafik), sağı sakin yerlerdir. Frame generation 2x açıkken ekranda görünen
+FPS bunun yaklaşık 1,7 katıdır.
+
+| Ekran kartı | 1280x720 sahne, DLSS Kalite | 960x540 sahne, DLSS Performans |
+|---|---|---|
+| RTX 3050 | 16–25 | 19–32 |
+| RTX 2060 | 17–27 | 20–34 |
+| **RTX 4050 Laptop 6 GB (ölçüldü)** | **18–27** | **20–35** |
+| RTX 3060 | 19–31 | 22–38 |
+| RTX 4060 | 22–36 | 25–44 |
+| RTX 4070 | 25–42 | 27–49 |
+| RTX 4080 | 27–47 | 29–54 |
+
+**Yalnızca RTX 4050 Laptop satırı gerçek ölçümdür** (i5-13500H, 32 GB RAM, 2560x1440 ekran). Diğer
+satırlar başlatıcının yaptığı kaba tahmindir: kartın adından bir güç puanı çıkarır ve ölçülen
+bilgisayara oranlar; işlemci aynı sınıfta ve kart belleği yeterli sayılmıştır. Oyunda hızı çoğu
+zaman işlemci sınırladığı için güçlü kartlarda kazanç sınırlı kalır. Başlatıcı aynı tahmini senin
+donanımın ve seçtiğin ayarlar için gösterir. Kendi ölçtüğün değerleri bildirirsen tabloyu
+düzeltiriz.
+
 ## Kaynaktan derleme
 
 [Rust](https://rustup.rs) (sürüm depoda sabitlenmiştir) ve "C++ ile masaüstü geliştirme" seçili
