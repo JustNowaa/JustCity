@@ -6,8 +6,7 @@
 
 JustCity, [Darner](https://git.gtahub.st/TrustNo1/Darner) motorunun değiştirilmiş bir sürümüdür ve
 aynı lisansla (GPL-3.0-or-later) dağıtılır. Darner'ın bütün telif ve emek satırları korunur:
-[LICENSE](LICENSE), [CREDITS.md](CREDITS.md). Darner'ın kendi ayrıntılı belgesi burada duruyor:
-[docs/darner-readme.md](docs/darner-readme.md).
+[LICENSE](LICENSE), [CREDITS.md](CREDITS.md).
 
 > **Bu depoda oyun dosyası yoktur ve olmayacaktır.** JustCity yalnızca bir uyumluluk katmanıdır;
 > çalışması için oyunun **kendi yasal kopyanın** Xbox Series klasörü gerekir
@@ -30,7 +29,7 @@ Destek olmak istersen: <https://buymeacoffee.com/justnowaaac>
 - Windows 10 ya da 11 (64 bit), AVX2 destekli işlemci
 - 32 GB RAM önerilir, oyun SSD'de olmalı
 - NVIDIA GeForce RTX ekran kartı ve güncel sürücü (RTX 20 ve sonrası; frame generation için RTX 40
-  ve sonrası). Diğer kartlar için bkz. [docs/darner-readme.md](docs/darner-readme.md)
+  ve sonrası). AMD ve Intel kartlarda açılabilir ama denenmedi.
 - Oyunun kendi kopyanın klasörü
 
 ## Kurulum
@@ -61,9 +60,27 @@ istersen `JustCity.exe`'nin yanına `ev-klasoru.txt` açıp ilk satırına klas�
 (ya da `DARNER_HOME` değişkenini ayarla). Ayar dosyası `justcity-settings.txt`, oyun günlükleri
 `logs\justcity-play-<tarih>-<saat>-<numara>.log`.
 
-Bütün F1 ayarlarının ve `DARNER_*` anahtarlarının açıklaması (İngilizce):
-[docs/darner-readme.md](docs/darner-readme.md). Kodun içinde motor kendi adlarını korur
-(`darner-*` paketleri, `DARNER_*` anahtarları); o belgede `darner.exe` yazan yerde `JustCity.exe` oku.
+### F1 menüsü
+
+Oyunun içinde **F1** bütün ayarları açar; her satırın altında ne yaptığı yazar. Sayfalar:
+
+| Sayfa | İçinde ne var |
+|---|---|
+| GÖRÜNTÜ | Grafik profili, çözünürlük, DLSS, keskinlik, FPS sınırı |
+| AYDINLATMA | Işın izleme ve ortam ışığı |
+| BELLEK | Doku kalitesi ve ekran kartı belleği sınırı |
+| KARE ÜRETİMİ | Frame generation ve türü |
+| EKRAN VE BİLGİ | Ekran seçenekleri, FPS'i neyin sınırladığı (F2) |
+| İSTATİSTİK PANELİ | F3 ile açılan panelde nelerin görüneceği |
+| KONTROLLER | Klavye, fare ve oyun kolu |
+| ARAÇLAR | Shader hazırlama, önbelleği temizleme, kayıtlar, ayarları sıfırlama |
+| GELİŞMİŞ | Deneme amaçlı anahtarlar; ne yaptığını bilmiyorsan dokunma |
+
+Çoğu ayar oyunu yeniden başlatınca geçerli olur; menü bunu kendisi yapar. Seçtiğin bir ayarla oyun
+açılmıyorsa `JustCity.exe`'yi **Shift** basılıyken başlat: o açılış için çözünürlük, ışın izleme,
+frame generation ve doku kalitesi varsayılana döner, F1'den düzeltirsin.
+
+Kodun içinde motor kendi adlarını korur (`darner-*` paketleri, `DARNER_*` anahtarları).
 
 ## Kaynaktan derleme
 
@@ -97,5 +114,4 @@ geçmişindedir.
 [Darner](https://git.gtahub.st/TrustNo1/Darner) engine (GPL-3.0-or-later), with a launcher (picture
 settings, a rough frame rate guess, preparing shaders and pipelines before play), Turkish menus and
 one tested set of starting settings. It contains no game files: you need your own legal copy of the
-title's Xbox Series folder. Darner's full documentation is in
-[docs/darner-readme.md](docs/darner-readme.md).
+title's Xbox Series folder.
