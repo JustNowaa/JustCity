@@ -115,7 +115,13 @@ const SETTINGS: &[(&str, &str)] = &[
     // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
     // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("DARNER_SUBMIT_SPLIT", "2"),
+    // Nowa (2026-12-04, RTX 4050 Laptop 6 GB, i5-13500H, prison dorm, 540p scene, frame
+    // generation off): on again, mode 2, with the askings ahead of the line's turn
+    // (`DARNER_ASK_LINE`): 28.1-28.7 fps against 27.7-28.0 without the two, the submitting
+    // thread 71 % busy against 89 %. Upstream had mode 1 off for distant trees that flickered
+    // out with it and the present queue; if that shows, `--set DARNER_SUBMIT_SPLIT=0`.
+    ("DARNER_SUBMIT_SPLIT", "2"),
+    ("DARNER_ASK_LINE", "1"),
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),

@@ -550,11 +550,33 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
     }
 }
 
+/// Nowa: whether the threads that translate lists are kept on the slow cores of a hybrid
+/// processor (`DARNER_LIST_SLOW=1`; off by default: the scheduler's choice).
+///
+/// Why: with four fast cores (i5-13500H: 4 fast with two logical processors each, 8 slow) the
+/// frame's chain is the title's own threads (timeline of 2026-12-04: 26 to 30 ms of a frame
+/// "outside our spans" on one title thread after another), and the submitting thread and its
+/// own are asked onto the fast cores as well. Eight translating threads that wake a few
+/// hundred times a frame take the fast cores' second logical processors from them.
+///
+/// Measured there (prison dorm, 540p scene, split sending): the submitting thread 21.2 ms a
+/// frame against 22.9 to 26.3, the frame the same (28.4 fps against 28.1 to 28.7), so it
+/// stays a switch. Keeping the title's "highest" threads on the fast cores as well was worse
+/// (26.4 fps): its job threads want more cores than the four fast ones.
+fn list_slow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_LIST_SLOW").is_some_and(|v| v == "1") && hybrid_slow().is_some())
+}
+
 /// Priority and core selection for command-list translators (`darner-list-*`).
 /// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
 pub(crate) fn keep_list_worker(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-    select_fast_cores(what, 3);
+    if list_slow() {
+        keep_off_the_frames_cores(what);
+    } else {
+        select_fast_cores(what, 3);
+    }
     let env = std::env::var("DARNER_LIST_PRIORITY").ok();
     let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
     if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
