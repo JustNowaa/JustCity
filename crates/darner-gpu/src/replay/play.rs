@@ -157,6 +157,7 @@ impl Options {
             || self.wait_lists
             || self.only.is_some()
             || !self.skip_shaders.is_empty()
+            || std::env::var_os("DARNER_REPLAY_TINY").is_some()
     }
 
     /// The same without the experiments.
@@ -637,7 +638,11 @@ impl Player {
         step("resources", &mut at);
         player.make_pipelines(options.shaders.as_deref()).context("creating replay pipelines")?;
         step("pipelines", &mut at);
-        player.make_descriptors().context("creating replay descriptor heaps")?;
+        if let Err(e) = player.make_descriptors() {
+            // SAFETY: a live device.
+            let reason = unsafe { player.device.GetDeviceRemovedReason() };
+            return Err(e.context(format!("creating replay descriptor heaps (the device's removal reason: {reason:?})")));
+        }
         step("descriptors", &mut at);
         if let Err(error) = player.load_contents() {
             if let Some(queue) = &player.info {
@@ -816,13 +821,103 @@ impl Player {
                 })
                 .collect()
         });
+        let textures_to: Option<D3D12_HEAP_PROPERTIES> = std::env::var("DARNER_REPLAY_TEXTURES").ok().and_then(|v| {
+            let pc = v.trim() == "pc";
+            if !pc && v.trim() != "card" {
+                return None;
+            }
+            let found = self
+                .frame
+                .heaps
+                .iter()
+                .filter(|h| !used_by_buffers_only.contains(&h.id))
+                .map(|h| gpu::to_props(&h.props))
+                .find(|p| (p.Type == D3D12_HEAP_TYPE_CUSTOM && p.MemoryPoolPreference == D3D12_MEMORY_POOL_L0) == pc);
+            eprintln!("replay: heaps of textures are all made as {found:?} (DARNER_REPLAY_TEXTURES={v})");
+            found
+        });
+        // `DARNER_REPLAY_UNSEEN=pc`: every buffer not seen made in the PC's memory; `auto`: those
+        // the capture holds nothing but zeros of (unset: all on the card).
+        let unseen = std::env::var("DARNER_REPLAY_UNSEEN").unwrap_or_default();
+        let with_bytes: HashSet<u32> = self.frame.contents.iter().filter(|c| c.file != wire::ZERO).map(|c| c.res).collect();
+        // `card:<k>/<n>`: of those with bytes, every n-th from the k-th on the card and the
+        // others in the PC's memory (the windows do not fit on a 6 GB card all at once: what
+        // each part gains, part by part).
+        let ordinal: HashMap<u32, usize> = {
+            let mut ids: Vec<u32> = self
+                .frame
+                .resources
+                .iter()
+                .filter(|r| matches!(r.place, Place::BackBuffer {}) && r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 && with_bytes.contains(&r.id))
+                .map(|r| r.id)
+                .collect();
+            ids.sort_unstable();
+            ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect()
+        };
+        let part: Option<(usize, usize)> = unseen.trim().strip_prefix("card:").and_then(|v| {
+            let (k, n) = v.split_once('/')?;
+            Some((k.parse().ok()?, n.parse::<usize>().ok().filter(|n| *n > 0)?))
+        });
+        // `refs`: on the card only those the frame's commands name by address (root views, vertex
+        // and index buffers, indirect arguments); `views`: those a view of the frame's descriptor
+        // heaps is of; `refs+views`: both. The others in the PC's memory.
+        let mut named: HashSet<u32> = HashSet::new();
+        let mut viewed: HashSet<u32> = HashSet::new();
+        if unseen.contains("refs") {
+            for l in &self.frame.lists {
+                for c in Cmd::all(&l.commands.0).unwrap_or_default() {
+                    match c {
+                        Cmd::RootView { va: Va::At { res, .. }, .. } => {
+                            named.insert(res);
+                        }
+                        Cmd::IndexBuffer { view: Some((Va::At { res, .. }, _, _)) } => {
+                            named.insert(res);
+                        }
+                        Cmd::VertexBuffers { views: Some(views), .. } => {
+                            for (va, _, _) in views {
+                                if let Va::At { res, .. } = va {
+                                    named.insert(res);
+                                }
+                            }
+                        }
+                        Cmd::Indirect { args, count, .. } => {
+                            named.insert(args);
+                            named.insert(count);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if unseen.contains("views") {
+            for h in &self.frame.descriptor_heaps {
+                viewed.extend(h.runs.iter().map(|(_, _, s)| s.res));
+            }
+        }
+        let by_use = unseen.contains("refs") || unseen.contains("views");
+        let unseen_in_pc = |id: u32| match (unseen.trim(), part) {
+            _ if by_use => !(named.contains(&id) || viewed.contains(&id)),
+            (_, Some((k, n))) => ordinal.get(&id).is_none_or(|i| i % n != k),
+            ("pc", _) => true,
+            ("auto", _) => !with_bytes.contains(&id),
+            _ => false,
+        };
         for h in &self.frame.heaps {
             if lean_heaps.as_ref().is_some_and(|k| !k.contains(&h.id)) {
                 continue;
             }
+            // Nowa (`DARNER_REPLAY_TEXTURES=pc` or `card`): every heap that holds textures made as
+            // the recorded ones in the PC's memory are, or as those on the card: what the place of
+            // the texture blocks costs.
+            let mut properties = props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id));
+            if !used_by_buffers_only.contains(&h.id)
+                && let Some(to) = textures_to
+            {
+                properties = to;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
-                Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
+                Properties: properties,
                 Alignment: h.alignment,
                 Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
             };
@@ -878,28 +973,48 @@ impl Player {
                         } else {
                             D3D12_RESOURCE_STATE_COMMON
                         };
-                        self.device.CreateCommittedResource(
-                            &p,
-                            D3D12_HEAP_FLAGS(flags & !DROP),
-                            &desc,
-                            state,
-                            clear,
-                            &mut made,
-                        )
+                        match castable_32(&self.device, &p, D3D12_HEAP_FLAGS(flags & !DROP), &desc, clear, &mut made) {
+                            Some(result) => result,
+                            None => self.device.CreateCommittedResource(
+                                &p,
+                                D3D12_HEAP_FLAGS(flags & !DROP),
+                                &desc,
+                                state,
+                                clear,
+                                &mut made,
+                            ),
+                        }
                     }
                     Place::BackBuffer {} => {
-                        let p = D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_DEFAULT,
-                            ..Default::default()
+                        // Nowa (`DARNER_REPLAY_UNSEEN=pc`): the buffers not seen made (the layer's
+                        // reserved buffers of the windows of title memory, made whole here) in the
+                        // PC's memory: every read and write of a window over the bus.
+                        let p = if is_buffer && unseen_in_pc(r.id) {
+                            D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_CUSTOM,
+                                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                                ..Default::default()
+                            }
+                        } else {
+                            D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            }
                         };
-                        self.device.CreateCommittedResource(
-                            &p,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COMMON,
-                            None,
-                            &mut made,
-                        )
+                        // (A texture the layer made castable is not seen made by the recorder
+                        // and comes here: `castable_32`.)
+                        match castable_32(&self.device, &p, D3D12_HEAP_FLAG_NONE, &desc, None, &mut made) {
+                            Some(result) => result,
+                            None => self.device.CreateCommittedResource(
+                                &p,
+                                D3D12_HEAP_FLAG_NONE,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut made,
+                            ),
+                        }
                     }
                 }
             };
@@ -930,6 +1045,59 @@ impl Player {
             }
             if !is_buffer {
                 self.start.insert(r.id, r.state.clone());
+            }
+        }
+        // Nowa (`DARNER_REPLAY_MEMORY=1`): where the frame's memory is made, by place.
+        if std::env::var_os("DARNER_REPLAY_MEMORY").is_some_and(|v| v == "1") {
+            let tag = |p: &D3D12_HEAP_PROPERTIES| {
+                if p.Type == D3D12_HEAP_TYPE_READBACK {
+                    "read-back"
+                } else if p.Type == D3D12_HEAP_TYPE_DEFAULT
+                    || p.Type.0 > D3D12_HEAP_TYPE_CUSTOM.0
+                    || (p.Type == D3D12_HEAP_TYPE_CUSTOM && p.MemoryPoolPreference == D3D12_MEMORY_POOL_L1)
+                {
+                    "card"
+                } else {
+                    "pc"
+                }
+            };
+            let mut sums: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+            let mut heap_tags: HashMap<u32, String> = HashMap::new();
+            for h in &self.frame.heaps {
+                let p = props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id));
+                let t = format!("{}{}", tag(&p), if nonresident(h.flags) { " (made not resident)" } else { "" });
+                let e = sums.entry(format!("heaps, {t}")).or_default();
+                *e = (e.0 + 1, e.1 + h.size);
+                heap_tags.insert(h.id, t);
+            }
+            for r in &self.frame.resources {
+                let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
+                let kind = if is_buffer { "buffers" } else { "textures" };
+                let size = if is_buffer {
+                    r.desc.width
+                } else {
+                    // SAFETY: a description the host took.
+                    let info = unsafe { self.device.GetResourceAllocationInfo(0, &[gpu::to_desc(&r.desc)]) };
+                    if info.SizeInBytes == u64::MAX { 0 } else { info.SizeInBytes }
+                };
+                let key = match &r.place {
+                    Place::Placed { heap, .. } => format!("  placed {kind} in heaps, {}", heap_tags.get(heap).map_or("no heap", |t| t.as_str())),
+                    Place::Committed { props: p, flags } => format!(
+                        "committed {kind}, {}{}",
+                        tag(&props(p, is_buffer && chosen(r, only))),
+                        if nonresident(*flags) { " (made not resident)" } else { "" }
+                    ),
+                    Place::BackBuffer {} => format!(
+                        "taken in unseen {kind}, {}{}",
+                        if is_buffer && unseen_in_pc(r.id) { "pc" } else { "card" },
+                        if with_bytes.contains(&r.id) { ", with bytes in the capture" } else { ", zeros or not in the capture" }
+                    ),
+                };
+                let e = sums.entry(key).or_default();
+                *e = (e.0 + 1, e.1 + size);
+            }
+            for (k, (n, bytes)) in &sums {
+                eprintln!("replay memory: {k}: {n}, {} MB", bytes >> 20);
             }
         }
         if failed > 0 {
@@ -1185,6 +1353,22 @@ impl Player {
                         .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), at);
                 }
             }
+            // Nowa (`DARNER_REPLAY_VIEW_CHECK=1`): the first view after which the device is gone.
+            static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if *CHECK.get_or_init(|| std::env::var_os("DARNER_REPLAY_VIEW_CHECK").is_some_and(|v| v == "1"))
+                && self.device.GetDeviceRemovedReason().is_err()
+                && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                let of = res.map(|r| {
+                    let d = r.GetDesc();
+                    (d.Dimension.0, d.Format.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Flags.0, d.SampleDesc.Count)
+                });
+                eprintln!(
+                    "replay: the device went at a view: kind {} described {} resource {} (gone {gone}) counter {} sampler heap {sampler};                      resource (dimension, format, width, height, depth, levels, flags, samples) {of:?}; description {:02x?}",
+                    s.kind, s.described, s.res, s.counter, &s.desc[..]
+                );
+            }
         }
     }
 
@@ -1238,6 +1422,19 @@ impl Player {
         }
         let mut made = HashMap::new();
         let mut full = 0;
+        // Nowa: on a 6 GB card the device went while these heaps were made (50 submissions, a
+        // version of two million views for each that replaces views in use). At most this many
+        // shader-visible heaps per recorded heap (`DARNER_REPLAY_HEAP_VERSIONS`; unset: as many
+        // as there are versions); past it the changes go into the last one, as when one cannot
+        // be made.
+        let most = std::env::var("DARNER_REPLAY_HEAP_VERSIONS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0);
+        eprintln!(
+            "replay: {} descriptor heaps ({:?} slots), {} versions of them (at most {:?} made of each)",
+            self.frame.descriptor_heaps.len(),
+            self.frame.descriptor_heaps.iter().map(|h| (h.kind, h.count)).collect::<Vec<_>>(),
+            versions.len(),
+            most
+        );
         for h in &self.frame.descriptor_heaps {
             let sampler = h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0;
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE(h.kind);
@@ -1276,6 +1473,7 @@ impl Player {
                     }
                 }
                 let mut all = Vec::new();
+                let mut heaps_made = 0usize;
                 for changes in &versions {
                     let mine: Vec<&(u32, u32, Slot)> =
                         changes.iter().filter(|(id, _, _)| *id == h.id).collect();
@@ -1294,8 +1492,12 @@ impl Player {
                         all.push(same);
                         continue;
                     }
-                    let heap = match make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-                        Ok(heap) => heap,
+                    let over = most.is_some_and(|most| heaps_made >= most) && !all.is_empty();
+                    let heap = match if over { Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)) } else { make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) } {
+                        Ok(heap) => {
+                            heaps_made += 1;
+                            heap
+                        }
                         // Room for no more of them: the changes go into the
                         // last one, and lists before see them too.
                         Err(_) if !all.is_empty() => {
@@ -2138,6 +2340,8 @@ impl Player {
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
+        let tiny = std::env::var("DARNER_REPLAY_TINY").unwrap_or_default();
+        let mut tinied = 0;
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
@@ -2197,6 +2401,42 @@ impl Player {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
                 }
+                // Nowa (`DARNER_REPLAY_TINY=dispatch,mesh,draw,indirect`): the same commands with
+                // next to no work in them (one group, one triangle, one record of an indirect
+                // call): what is left is what a command costs whatever it does.
+                if !tiny.is_empty() {
+                    let mut bound = NONE;
+                    for c in cmds.iter_mut() {
+                        match c {
+                            Cmd::Pipeline { pso } => bound = *pso,
+                            Cmd::Dispatch { groups }
+                                if tiny.contains("dispatch") && !clamp.contains(&bound) && !hash.contains(&bound) =>
+                            {
+                                groups.iter_mut().for_each(|g| *g = (*g).min(1));
+                                tinied += 1;
+                            }
+                            Cmd::DispatchMesh { groups } if tiny.contains("mesh") => {
+                                groups.iter_mut().for_each(|g| *g = (*g).min(1));
+                                tinied += 1;
+                            }
+                            Cmd::Draw { vertices, instances, .. } if tiny.contains("draw") => {
+                                *vertices = (*vertices).min(3);
+                                *instances = (*instances).min(1);
+                                tinied += 1;
+                            }
+                            Cmd::DrawIndexed { indices, instances, .. } if tiny.contains("draw") => {
+                                *indices = (*indices).min(3);
+                                *instances = (*instances).min(1);
+                                tinied += 1;
+                            }
+                            Cmd::Indirect { most, .. } if tiny.contains("indirect") => {
+                                *most = (*most).min(1);
+                                tinied += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 lists.push(cmds);
             }
             out.push(lists);
@@ -2229,6 +2469,9 @@ impl Player {
             report.notes.push(format!(
                 "--merge-barriers joined {merged} barrier calls to ones before them"
             ));
+        }
+        if !tiny.is_empty() {
+            report.notes.push(format!("DARNER_REPLAY_TINY={tiny}: {tinied} commands made small"));
         }
         out
     }
@@ -3265,6 +3508,31 @@ impl Player {
         let mut kinds: BTreeMap<&str, (Vec<f64>, u32)> = BTreeMap::new();
         let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::new();
         let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
+        // DARNER_REPLAY_TIMES=<file>: every command's time (the median of the
+        // loops), in the frame's order: list, kind, pipeline, ms.
+        if let Ok(path) = std::env::var("DARNER_REPLAY_TIMES") {
+            let mut rows: Vec<(usize, &str, u32, Vec<f64>)> = Vec::new();
+            for (n, stamps) in loops.iter().enumerate() {
+                let mut i = 0;
+                for (list, l) in built.steps.iter().flat_map(|(_, l)| l).enumerate() {
+                    let mut before = stamps[l.first as usize];
+                    for &(at, kind, pso) in &l.stamps {
+                        let ms = stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
+                        before = before.max(stamps[at]);
+                        if n == 0 {
+                            rows.push((list, kind, pso, Vec::new()));
+                        }
+                        rows[i].3.push(ms);
+                        i += 1;
+                    }
+                }
+            }
+            let mut text = String::new();
+            for (list, kind, pso, ms) in &rows {
+                let _ = writeln!(text, "{list}	{kind}	{pso}	{:.5}", median(ms));
+            }
+            let _ = std::fs::write(&path, text);
+        }
         for stamps in loops {
             let mut of_kind: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
             let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
@@ -3647,6 +3915,62 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
     seen.into_iter()
         .map(|(id, (n, text))| format!("debug layer: {n} errors {id}, first: {text}"))
         .collect()
+}
+
+
+/// Nowa: a texture shaders write in a format of 32 bits a texel is made by the layer with the
+/// other such formats as castable ones (`DARNER_ALIAS_SHARE`, `crate::resource`'s
+/// `committed_castable`, through `CreateCommittedResource3`, which the recorder does not see: such
+/// a texture is taken in as a back buffer is). Made plainly, its R9G9B9E5 view of an R32_UINT
+/// texture took the device (0x887A0001) on an RTX 4050. `None`: not such a texture, or no
+/// `ID3D12Device10`.
+///
+/// # Safety
+/// As `CreateCommittedResource`: `clear`, if given, points to a clear value.
+unsafe fn castable_32(
+    device: &ID3D12Device,
+    heap: &D3D12_HEAP_PROPERTIES,
+    flags: D3D12_HEAP_FLAGS,
+    desc: &D3D12_RESOURCE_DESC,
+    clear: Option<*const D3D12_CLEAR_VALUE>,
+    made: &mut Option<ID3D12Resource>,
+) -> Option<windows::core::Result<()>> {
+    const CASTABLE_32: [i32; 4] = [42, 43, 41, 67];
+    let castable = desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && desc.SampleDesc.Count <= 1
+        && (CASTABLE_32.contains(&desc.Format.0) || desc.Format.0 == 39);
+    if !castable {
+        return None;
+    }
+    let device10 = windows::core::Interface::cast::<ID3D12Device10>(device).ok()?;
+    let others: Vec<DXGI_FORMAT> = CASTABLE_32.iter().filter(|f| **f != desc.Format.0).map(|f| DXGI_FORMAT(*f)).collect();
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: desc.Dimension,
+        Alignment: desc.Alignment,
+        Width: desc.Width,
+        Height: desc.Height,
+        DepthOrArraySize: desc.DepthOrArraySize,
+        MipLevels: desc.MipLevels,
+        Format: desc.Format,
+        SampleDesc: desc.SampleDesc,
+        Layout: desc.Layout,
+        Flags: desc.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    // SAFETY: the caller's.
+    Some(unsafe {
+        device10.CreateCommittedResource3::<Option<&ID3D12ProtectedResourceSession>, ID3D12Resource>(
+            heap,
+            flags,
+            &d1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            clear,
+            None,
+            Some(&others),
+            made,
+        )
+    })
 }
 
 #[cfg(test)]

@@ -464,7 +464,13 @@ impl Capture {
         let device = self.worker.device.clone();
         let mut pieces: Vec<Piece> = Vec::new();
         for res in all.iter().filter(|res| res.seen == Seen::No) {
-            if matches!(res.place, Place::BackBuffer {}) || self.idle.contains(&res.id) {
+            // Nowa: a buffer not seen made has contents like any other. The layer's reserved
+            // buffers of the windows of title memory (`crate::pagebuf`) are such: left out, a
+            // replay read zeros wherever a shader read a window, its mesh draws drew nothing
+            // (6,017 of them left out changed neither the picture nor 3 ms of 29), and the
+            // frame's geometry was not in it. Textures taken in so (a swap chain's) stay out.
+            let unseen = matches!(res.place, Place::BackBuffer {});
+            if (unseen && !(res.is_buffer() && copyable_unseen(res))) || self.idle.contains(&res.id) {
                 continue;
             }
             if res.is_buffer() {
@@ -1091,6 +1097,19 @@ struct Piece {
     count: u32,
     len: u64,
     at: u64,
+}
+
+/// Nowa: whether a buffer the recorder did not see made can be copied from: a reserved one (it has
+/// no heap of its own) or one in a default heap (not one in read-back memory, which is never a
+/// copy's source).
+fn copyable_unseen(res: &Res) -> bool {
+    let object = res.object();
+    let mut props = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a live resource.
+    match unsafe { object.GetHeapProperties(Some(&mut props), None) } {
+        Err(_) => true,
+        Ok(()) => props.Type == D3D12_HEAP_TYPE_DEFAULT,
+    }
 }
 
 /// Records the copies of `pieces` into `to`. Textures are moved to a state

@@ -26,6 +26,29 @@
 //! that the heap itself goes; under it by a heap and [`SLACK`] or more, heaps may be made; between, the pages
 //! keep the heaps there are.
 //!
+//! Another order (`DARNER_HOT_PAGES_DRAWS=1`; off: by the bytes read alone; Nowa): the
+//! bytes read of a page a frame times how often each byte read of its window was asked for
+//! (`crate::winreads` `Reads::asks_a_read`: the bytes asked, every draw counted, over a frame's
+//! union), less the write cost. A root view gives no length, so a window one names is read "to
+//! its end" by the count of a frame's union whether one draw names it or thirty: nearly every
+//! page of such a window scores a full 64 KiB a frame, the pages tie, and with less room than
+//! pages the ones that came first stay (a tie goes by the window's place in the list, and a page
+//! waiting needs twice a hot one's score). Seen on a 6 GB card in the title's most crowded city
+//! (2026-12-04, 720 scene, full textures): 27,000 to 34,000 pages (1.7 to 2.1 GB) wanted, room
+//! for 10,000 to 12,000, 900 to 1,280 MB a frame left to the bus by that count, the card 99 %
+//! busy at 44 W of 95, and the windows read whole asked 3 to 31 times their length a frame. The
+//! asks are of wide ranges, upper bounds: how often a window is named, not what is read of it.
+//! The lines in and out still go by the bytes read; the report gives the share of the asks that
+//! is of pages on the card, with the order on or off.
+//!
+//! Measured there the same day (the order flipped every 60 s by `DARNER_AB`, three phases each
+//! way, 46 samples, the scene not still: 2,200 to 9,100 draws): the share of the asks on the
+//! card rose from 59-78 % to 84-89 %, and the card's time did not follow: fitted against the
+//! draws, +0.9 ms with the order on (standard error 0.9), the frame -2.1 ms (2.6). The fit
+//! itself: the card's time 38 ms + 2.0 ms a thousand draws at a 720 scene, so most of it does
+//! not go by the draws, and which of these pages are on the card is not what holds it there.
+//! Hence off.
+//!
 //! A hot page keeps its tile in the PC's memory as the CPU's side: the CPU goes on writing title
 //! bytes there, and what it writes is sent (copied on the card's queue from that tile to the
 //! tile on the card) by the next submission's sends, ahead of the title's list
@@ -114,9 +137,15 @@ fn first() -> bool {
     })
 }
 
+/// `DARNER_HOT_PAGES_DRAWS=1` (Nowa; off): the pages are ordered by how often they are asked
+/// for, not only by the bytes read of them (the module's note: no gain measured).
+fn by_draws() -> bool {
+    crate::asked_for!("DARNER_HOT_PAGES_DRAWS")
+}
+
 /// A hot page stays while its score is this share of [`min_read`].
 const KEEP: f64 = 0.5;
-/// A page waiting takes a hot page's place when its score is this many times that page's.
+/// A page waiting takes a hot page's place when its rank is this many times that page's.
 const SWAP: f64 = 2.0;
 
 /// Whether a new heap may be made on the card for hot pages (`crate::pagebuf` `take_hot`): as
@@ -131,8 +160,11 @@ pub(crate) fn heap_room() -> bool {
 /// A page that may be hot, for [`select`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Candidate {
-    /// Bytes read a frame less the write cost (bytes a frame).
+    /// Bytes read a frame less the write cost (bytes a frame): what the lines in and out weigh.
     pub(crate) score: f64,
+    /// What the pages are ordered by, the hottest first: the score, or with [`by_draws`] the
+    /// bytes read a frame times how often each was asked for, less the write cost.
+    pub(crate) rank: f64,
     /// On the card now.
     pub(crate) hot: bool,
 }
@@ -140,9 +172,10 @@ pub(crate) struct Candidate {
 /// Which pages move: of `pages`, the indices to go to the card and those to go back, with at most
 /// `room` hot after, at most `moves` going to the card, a page going there with a score of
 /// `min_in` or more, a hot page staying while its score is `keep` × `min_in` or more, and a page
-/// waiting taking a hot page's place when its score is `swap` times that page's.
+/// waiting taking a hot page's place when its rank is `swap` times that page's. The pages with
+/// the highest rank come first, in and to stay.
 pub(crate) fn select(pages: &[Candidate], room: usize, min_in: f64, keep: f64, swap: f64, moves: usize) -> (Vec<usize>, Vec<usize>) {
-    let by_score = |a: &usize, b: &usize| pages[*b].score.total_cmp(&pages[*a].score).then(a.cmp(b));
+    let by_score = |a: &usize, b: &usize| pages[*b].rank.total_cmp(&pages[*a].rank).then(a.cmp(b));
     let mut hot: Vec<usize> = (0..pages.len()).filter(|&i| pages[i].hot).collect();
     let mut cold: Vec<usize> = (0..pages.len()).filter(|&i| !pages[i].hot && pages[i].score >= min_in).collect();
     hot.sort_unstable_by(by_score);
@@ -168,12 +201,12 @@ pub(crate) fn select(pages: &[Candidate], room: usize, min_in: f64, keep: f64, s
         };
         ins.push(i);
     }
-    // Then a page waiting takes the place of the coldest hot one it outscores by `swap`.
+    // Then a page waiting takes the place of the coldest hot one it outranks by `swap`.
     while ins.len() < moves {
         let (Some(&i), Some(&coldest)) = (next.peek(), hot.last()) else {
             break;
         };
-        if pages[i].score < swap * pages[coldest].score {
+        if pages[i].rank < swap * pages[coldest].rank {
             break;
         }
         out.extend(hot.pop());
@@ -247,12 +280,12 @@ pub(crate) fn heaps_off(budget: u64, used: u64, headroom: u64) -> (u64, u64) {
 /// not go back whatever leaves it), and of them the ones whose pages are read least (`pages`
 /// with the heap each hot one is in, `heap_of`). One open heap always stays.
 pub(crate) fn victims(heaps: &[(usize, u32, bool)], pages: &[Candidate], heap_of: &[Option<usize>], most: usize) -> Vec<usize> {
-    // (place, free tiles, hot pages, their scores' sum)
+    // (place, free tiles, hot pages, their ranks' sum)
     let mut open: Vec<(usize, u32, u32, f64)> = heaps.iter().filter(|h| !h.2).map(|&(place, free, _)| (place, free, 0, 0.0)).collect();
     for (page, at) in pages.iter().zip(heap_of) {
         if let Some(o) = at.and_then(|place| open.iter_mut().find(|o| o.0 == place)) {
             o.2 += 1;
-            o.3 += page.score.max(0.0);
+            o.3 += page.rank.max(0.0);
         }
     }
     let others = |o: &(usize, u32, u32, f64)| HEAP_TILES.saturating_sub(o.1 + o.2);
@@ -268,6 +301,11 @@ static SETTLE: AtomicU64 = AtomicU64::new(0);
 /// What the last look found, for [`report`]: hot pages it wanted, room (tiles), whether textures
 /// waited, candidates, pages asked to move in and out, heaps closing, the line (MB).
 static LOOK: Mutex<[u64; 8]> = Mutex::new([0; 8]);
+
+/// What the last look found, for [`report`]: the bytes a frame asked of the pages with memory,
+/// every range counted (bytes read times `Reads::asks_a_read` of their window), of those on the
+/// card as the look found them, and of all.
+static ASKED: Mutex<[f64; 2]> = Mutex::new([0.0; 2]);
 
 /// Once a frame (the host's present): every [`every`] frames, the look.
 pub(crate) fn sweep(frame: u64) {
@@ -285,15 +323,25 @@ pub(crate) fn sweep(frame: u64) {
     // The heap of the pool each hot one's tile on the card is in.
     let mut heap_of: Vec<Option<usize>> = Vec::new();
     let (min_in, cost) = (min_read(), write_cost());
+    let draws = by_draws();
+    let mut asked = [0.0f64; 2];
     for (w, (shadow, paged)) in windows.iter().enumerate() {
         let Some(view) = paged.hot_view() else {
             continue;
         };
         let reads = shadow.window_reads_now();
+        // The window's pages among `pages`, each one's bytes read a frame beside it; the bytes
+        // read of the window since the last look; of its pages with memory, the bytes read a
+        // frame of those on the card and of all.
+        let first = pages.len();
+        let mut read_of: Vec<f64> = Vec::new();
+        let (mut since, mut read_hot, mut read_all) = (0u64, 0.0f64, 0.0f64);
         for (tile, &(has, heap)) in view.iter().enumerate() {
             let tile = tile as u32;
             let hot = heap.is_some();
-            let read = f64::from(reads.map_or(0, |r| r.take_since(tile))) / frames;
+            let taken = reads.map_or(0, |r| r.take_since(tile));
+            since += u64::from(taken);
+            let read = f64::from(taken) / frames;
             let wrote = f64::from(paged.take_wrote(tile)) / frames;
             let Some(heat) = paged.heat(tile) else {
                 continue;
@@ -307,16 +355,44 @@ pub(crate) fn sweep(frame: u64) {
             };
             let (read, wrote) = (mean(0, read), mean(1, wrote));
             let score = read - cost * wrote;
+            if has {
+                read_all += read;
+                if hot {
+                    read_hot += read;
+                }
+            }
             if has && (hot || score >= min_in) {
-                pages.push(Candidate { score, hot });
+                pages.push(Candidate { score, rank: score, hot });
+                read_of.push(read);
                 which.push((w, tile));
                 heap_of.push(heap);
             }
         }
+        // How often each byte read of the window was asked for (kept up whether the pages are
+        // ordered by it or not, so that the report weighs both ways alike, and a switch flipped
+        // while the title runs finds it current).
+        let asks = reads.map_or(1.0, |r| r.asks_a_read(since));
+        asked[0] += read_hot * asks;
+        asked[1] += read_all * asks;
+        if draws {
+            for (page, read) in pages[first..].iter_mut().zip(&read_of) {
+                page.rank = page.score + read * (asks - 1.0);
+            }
+        }
     }
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = asked;
     // The room, by whole heaps; `leaves`: the pages of heaps that close, which go back whatever
     // their score (they wait as any page from the next look).
     let mut leaves = vec![false; pages.len()];
+    // The order by asks switched off while the title runs (`DARNER_AB` names it; never
+    // otherwise): every hot page goes back and the room fills again in the old order. Alike in
+    // score, the pages the other order chose would all stay, and the phase would measure them.
+    static ORDERED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    if ORDERED.swap(if draws { 2 } else { 1 }, Ordering::Relaxed) == 2 && !draws {
+        for (leave, page) in leaves.iter_mut().zip(&pages) {
+            *leave = page.hot;
+        }
+    }
     let (mut closing, mut line) = (0u64, 0u64);
     let room = match memory {
         Some([budget, used, ..]) if !wait => {
@@ -414,6 +490,7 @@ pub(crate) fn report(frames: f64, hot_read: u64, pc_read: u64, card_read: u64) {
         d
     };
     let look = *LOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let asked = *ASKED.lock().unwrap_or_else(|e| e.into_inner());
     let mb = |b: u64| b as f64 / f64::from(1u32 << 20);
     let sent = (d[3] + d[4]) as f64 / frames;
     let saved = hot_read as f64 / frames / crate::winreads::BUS_BYTES_A_MS;
@@ -422,7 +499,8 @@ pub(crate) fn report(frames: f64, hot_read: u64, pc_read: u64, card_read: u64) {
          a frame: read from the card {:.1} MB (hot pages {:.1} MB), from the PC's memory {:.1} MB; sent for hot pages {:.2} MB \
          ({:.2} MB of CPU writes + {:.2} MB of pages moved whole); moved to the card {} and back {} over {frames:.0} frames ({} found no room); \
          card time saved about {saved:.2} ms a frame (hot reads at 6.4 GB/s; less the sends {:.2} ms); the last look: {} hot, room {} tiles, \
-         textures waiting {}, {} candidates, {} in, {} out, {} heaps closing, the line at {} MB",
+         textures waiting {}, {} candidates, {} in, {} out, {} heaps closing, the line at {} MB; asked of the pages with memory, every draw \
+         counted: {:.0} MB a frame, {:.0} % of it of pages on the card (pages ordered by it: {}, DARNER_HOT_PAGES_DRAWS)",
         mb(now[0] * TILE),
         now[0],
         cap() >> 20,
@@ -445,6 +523,9 @@ pub(crate) fn report(frames: f64, hot_read: u64, pc_read: u64, card_read: u64) {
         look[5],
         look[6],
         look[7],
+        asked[1] / f64::from(1u32 << 20),
+        if asked[1] > 0.0 { 100.0 * asked[0] / asked[1] } else { 0.0 },
+        by_draws(),
     );
 }
 
@@ -453,7 +534,35 @@ mod tests {
     use super::*;
 
     fn c(score: f64, hot: bool) -> Candidate {
-        Candidate { score, hot }
+        Candidate { score, rank: score, hot }
+    }
+
+    #[test]
+    fn pages_read_alike_go_by_how_often_they_are_asked_for() {
+        // Four pages read whole (64 KiB a frame each), asked 1, 30, 3 and 12 times over.
+        let page = |asks: f64, hot: bool| Candidate { score: 65536.0, rank: 65536.0 * asks, hot };
+        let pages = [page(1.0, false), page(30.0, false), page(3.0, false), page(12.0, false)];
+        // Room for two: the two asked most, not the first two.
+        let (ins, outs) = select(&pages, 2, 16384.0, KEEP, SWAP, 100);
+        assert_eq!(ins, vec![1, 3]);
+        assert!(outs.is_empty());
+        // The card full of the two asked least: the two asked most take their places (30 against
+        // 1, then 12 against 3: each over twice).
+        let pages = [page(1.0, true), page(30.0, false), page(3.0, true), page(12.0, false)];
+        let (ins, outs) = select(&pages, 2, 16384.0, KEEP, SWAP, 100);
+        assert_eq!((ins, outs), (vec![1, 3], vec![0, 2]));
+        // Asked 5 times against a hot page's 3: under twice, it waits.
+        let pages = [page(3.0, true), page(5.0, false)];
+        let (ins, outs) = select(&pages, 1, 16384.0, KEEP, SWAP, 100);
+        assert!(ins.is_empty() && outs.is_empty());
+        // The lines in and out go by the bytes read, whatever the asks: a page read 2 KiB a frame
+        // and asked a thousand times over does not go in, and a hot one read that little goes back.
+        let little = |hot: bool| Candidate { score: 2048.0, rank: 2048.0 * 1000.0, hot };
+        let (ins, outs) = select(&[little(false)], 4, 16384.0, KEEP, SWAP, 100);
+        assert!(ins.is_empty() && outs.is_empty());
+        let (ins, outs) = select(&[little(true)], 4, 16384.0, KEEP, SWAP, 100);
+        assert!(ins.is_empty());
+        assert_eq!(outs, vec![0]);
     }
 
     #[test]

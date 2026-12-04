@@ -1729,7 +1729,76 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+/// JustCity: coarse pixel shading the layer forces on the title's scene passes
+/// (`DARNER_VRS=2x2`, `2x1` or `1x2`; unset or `0`: off). The title never asks for a
+/// coarse rate itself. A pass is shaded coarsely when it has a colour target whose height is
+/// from `DARNER_VRS_MIN_HEIGHT` (400) to `DARNER_VRS_MAX_HEIGHT` (900) lines: the scene
+/// before the upscaler (720 or 540 lines in the Series S picture), not the small maps and
+/// not what is drawn at the output size after it (the HUD, text). Depth-only passes have
+/// no pixels to shade. None on a card without variable-rate shading.
+struct Vrs {
+    rate: D3D12_SHADING_RATE,
+    heights: std::ops::RangeInclusive<i32>,
+}
+
+fn vrs() -> Option<&'static Vrs> {
+    static VRS: std::sync::OnceLock<Option<Vrs>> = std::sync::OnceLock::new();
+    VRS.get_or_init(|| {
+        let rate = match std::env::var("DARNER_VRS").ok()?.trim() {
+            "2x2" => D3D12_SHADING_RATE_2X2,
+            "2x1" => D3D12_SHADING_RATE_2X1,
+            "1x2" => D3D12_SHADING_RATE_1X2,
+            _ => return None,
+        };
+        let number = |name: &str, default: i32| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let heights = number("DARNER_VRS_MIN_HEIGHT", 400)..=number("DARNER_VRS_MAX_HEIGHT", 900);
+        let host = crate::host::host()?;
+        let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: a structure of the size the call is told.
+        let asked = unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o6).cast(), size_of_val(&o6) as u32) };
+        if asked.is_err() || o6.VariableShadingRateTier.0 < 1 {
+            tracing::warn!("coarse shading (DARNER_VRS) is not on: this card has no variable-rate shading");
+            return None;
+        }
+        tracing::info!(rate = ?rate, min_height = *heights.start(), max_height = *heights.end(), tier = o6.VariableShadingRateTier.0, "coarse shading (DARNER_VRS): the scene's passes are shaded at this rate");
+        Some(Vrs { rate, heights })
+    })
+    .as_ref()
+}
+
+/// The rate for a pass with `colours` colour targets and these bounds; 1x1 with it off.
+fn vrs_rate(colours: usize, bounds: Option<(i32, i32)>) -> D3D12_SHADING_RATE {
+    match (vrs(), bounds) {
+        (Some(v), Some((_, height))) if colours > 0 && v.heights.contains(&height) => v.rate,
+        _ => D3D12_SHADING_RATE_1X1,
+    }
+}
+
+/// Coarse passes set since the last 5-second line.
+pub(crate) static VRS_COARSE: AtomicU64 = AtomicU64::new(0);
+
+fn vrs_apply(list: &HostList, rate: D3D12_SHADING_RATE) {
+    if vrs().is_none() {
+        return;
+    }
+    if let Ok(l5) = list.list.cast::<ID3D12GraphicsCommandList5>() {
+        if rate != D3D12_SHADING_RATE_1X1 {
+            VRS_COARSE.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: an open list; no combiners (pass-through).
+        unsafe { l5.RSSetShadingRate(rate, None) };
+    }
+}
+
+/// Full-rate shading for a pass of the layer's own on the title's list (its pixel shaders
+/// copy data, one value a pixel); [`BoundTargets::restore`] puts the pass's rate back.
+pub(crate) fn vrs_own_pass(list: &HostList) {
+    vrs_apply(list, D3D12_SHADING_RATE_1X1);
+}
+
 struct BoundTargets {
+    /// JustCity: the shading rate of the pass ([`vrs_rate`]).
+    rate: D3D12_SHADING_RATE,
     keys: (Vec<TargetKey>, Option<TargetKey>),
     colour: Vec<(Option<ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
     depth: Option<(ID3D12Resource, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
@@ -1768,6 +1837,7 @@ impl BoundTargets {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        vrs_apply(list, self.rate);
     }
 }
 
@@ -2421,6 +2491,7 @@ impl State {
         let bounds_changed = self.target_bounds != bounds;
         self.target_bounds = bounds;
         let bound = BoundTargets {
+            rate: vrs_rate(self.targets.len(), bounds),
             keys: (keys.to_vec(), depth_key),
             colour: views.iter().map(|&(texture, desc)| (texture.cloned(), desc)).collect(),
             depth: dsv.map(|(texture, _, desc)| (texture.clone(), desc)),

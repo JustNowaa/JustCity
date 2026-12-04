@@ -15,7 +15,7 @@
 //! The settings are read once at start, so a change is saved at once (as well as by the save
 //! lines) to the file
 //! `DARNER_MENU_FILE` names (`scripts\play-nvidia.ps1` sets it to
-//! `darner-settings.txt` in the repository's folder and applies it at every
+//! `justcity-settings.txt` in the repository's folder and applies it at every
 //! start) and takes effect at the next start; "SAVE AND RESTART" starts the
 //! launcher again (`DARNER_MENU_PLAY`, with `DARNER_MENU_ARGS`) and ends
 //! this run. The `DARNER_MENU_...` settings are the launcher's own choices
@@ -59,7 +59,7 @@ const ROWS: usize = 20;
 #[cfg(test)]
 const LINES: u32 = ROWS as u32 + 9;
 /// The box's title.
-const TITLE: &str = "DARNER SETTINGS";
+const TITLE: &str = "JUSTCITY SETTINGS";
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 0;
 const ABOUT_PRELOAD: [&str; 3] = [
@@ -140,7 +140,7 @@ const ABOUT_MFG: [&str; 3] = [
 const DLSS: &str = "DARNER_MENU_DLSS";
 const ABOUT_NO_DLSS: [&str; 3] = [
     "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
-    "IN DARNER PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
+    "IN JUSTCITY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
     "FOR THE SCRIPT LAUNCHER, RUN GET-NVIDIA-DLSS.CMD.",
 ];
 /// Frame generation that this run did not start with: it is made ready only at a start with it
@@ -202,7 +202,7 @@ const ABOUT_S_RES: [&str; 3] = [
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: Nowa is a modified version of Darner, and where Darner comes
 /// from (kept visible for the licence; see LICENSE and CREDITS).
-const REPO: &str = "NOWA - DARNER TABANLI: CODEFLOE.COM/TRUSTNO1/DARNER";
+const REPO: &str = "JUSTCITY - DARNER MOTORU ÜZERİNE GELİŞTİRİLMİŞTİR";
 const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
@@ -415,7 +415,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "DARNER_PANEL_GAME" => [
             "WHICH CONSOLE THE GAME THINKS IT RUNS ON (SERIES X OR S)",
-            "AND WHICH BUILD OF DARNER THIS IS.",
+            "AND WHICH BUILD OF JUSTCITY THIS IS.",
             "",
         ],
         "DARNER_PANEL_PICTURE" => [
@@ -795,12 +795,12 @@ fn get(var: &str) -> String {
 
 /// Where the menu saves: the file `DARNER_MENU_FILE` names (`darner play` sets it); else,
 /// however the game was started (a script, another launcher), the one `darner play` reads at
-/// every start, `darner-settings.txt` in `DARNER_HOME` or `%LOCALAPPDATA%\darner`.
+/// every start, `justcity-settings.txt` in `DARNER_HOME` or `%LOCALAPPDATA%\darner`.
 fn settings_file() -> Option<std::path::PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     set("DARNER_MENU_FILE")
-        .or_else(|| set("DARNER_HOME").map(|home| home.join("darner-settings.txt")))
-        .or_else(|| set("LOCALAPPDATA").map(|base| base.join("darner").join("darner-settings.txt")))
+        .or_else(|| set("DARNER_HOME").map(|home| home.join("justcity-settings.txt")))
+        .or_else(|| set("LOCALAPPDATA").map(|base| base.join("darner").join("justcity-settings.txt")))
 }
 
 /// The first start of a new darner.exe: the seconds it plays before it starts
@@ -827,7 +827,7 @@ fn mark_written(mark: &std::path::Path) -> bool {
     if let Some(dir) = mark.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    std::fs::write(mark, "this darner.exe was warmed up (its first start, then a restart)\r\n").is_ok()
+    std::fs::write(mark, "this JustCity.exe was warmed up (its first start, then a restart)\r\n").is_ok()
 }
 
 /// The start's notice lines for the warm-up start ([`warmup_seconds`]).
@@ -2030,7 +2030,7 @@ impl Menu {
                 } else {
                     // Started some other way (a script, another launcher): the file `darner play`
                     // reads at every start, which this start did not.
-                    "SAVED. APPLIES WHEN DARNER.EXE STARTS THE GAME"
+                    "SAVED. APPLIES WHEN JUSTCITY.EXE STARTS THE GAME"
                 }
                 .to_owned();
                 true
@@ -2126,7 +2126,7 @@ impl Menu {
         let mark = std::path::PathBuf::from(get("DARNER_WARMUP_MARK"));
         let marked = mark.as_os_str().is_empty() || mark_written(&mark);
         if marked {
-            tracing::info!(seconds, mark = %mark.display(), "first start of this darner.exe: warmed up; the game starts again");
+            tracing::info!(seconds, mark = %mark.display(), "first start of this JustCity.exe: warmed up; the game starts again");
             self.restart(Then::Play);
         } else {
             // The launcher arms a warm-up whenever no mark exists: one the
@@ -2965,7 +2965,7 @@ mod tests {
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("darner-settings.txt");
+        let file = dir.path().join("justcity-settings.txt");
         let original = b"DARNER_EXTRA_SWITCH=keep\r\n";
         std::fs::write(&file, original).unwrap();
         // Allow ordinary writes. Deny deletion or replacement while this handle is open.
@@ -2993,7 +2993,7 @@ mod tests {
     #[test]
     fn failed_settings_read_keeps_the_previous_file() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("darner-settings.txt");
+        let file = dir.path().join("justcity-settings.txt");
         let original = [0xff];
         std::fs::write(&file, original).unwrap();
 
@@ -3005,7 +3005,7 @@ mod tests {
     #[test]
     fn reset_settings_reports_errors_and_accepts_missing_file() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("darner-settings.txt");
+        let file = dir.path().join("justcity-settings.txt");
         let mut menu = settings_test_menu();
 
         menu.reset_at(&file);
@@ -3042,7 +3042,7 @@ mod tests {
         let _env = SETTINGS_FILE_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = Restore(["DARNER_MENU_FILE", "DARNER_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("darner-settings.txt");
+        let file = dir.path().join("justcity-settings.txt");
         // SAFETY: the focused test runs serially; Windows serializes environment access.
         unsafe {
             std::env::set_var("DARNER_MENU_FILE", &file);
@@ -3094,7 +3094,7 @@ mod tests {
         let _env = test_env_lock();
         let _restore = Restore(["DARNER_MENU_FILE", SHARPEN].map(|key| (key, std::env::var_os(key))).into());
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("darner-settings.txt");
+        let file = dir.path().join("justcity-settings.txt");
         // SAFETY: the variables are changed under the settings-file lock; Windows serializes environment access.
         unsafe {
             std::env::set_var("DARNER_MENU_FILE", &file);
@@ -3208,9 +3208,9 @@ mod tests {
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "DARNER_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
-        let text = std::fs::read_to_string(home.join("darner-settings.txt")).expect("saved without a save line");
+        let text = std::fs::read_to_string(home.join("justcity-settings.txt")).expect("saved without a save line");
         assert!(text.contains("DARNER_MENU_DLSS=quality"), "{text}");
-        assert_eq!(menu.note, "SAVED. APPLIES WHEN DARNER.EXE STARTS THE GAME");
+        assert_eq!(menu.note, "SAVED. APPLIES WHEN JUSTCITY.EXE STARTS THE GAME");
         // A later start may have no NVIDIA files. An unrelated F1 edit must merge with
         // the settings on disk, even if that launcher showed DLSS as off.
         menu.values[dlss] = "off".to_owned();
@@ -3218,7 +3218,7 @@ mod tests {
         menu.values[fps] = "120".to_owned();
         menu.started = menu.values.clone();
         menu.change_and_save(fps, 1);
-        let text = std::fs::read_to_string(home.join("darner-settings.txt")).unwrap();
+        let text = std::fs::read_to_string(home.join("justcity-settings.txt")).unwrap();
         assert!(text.lines().any(|line| line == "DARNER_MENU_DLSS=quality"));
         assert!(text.lines().any(|line| line == "DARNER_MENU_FPS=60"));
 
@@ -3229,7 +3229,7 @@ mod tests {
         menu.started = menu.values.clone();
         menu.change_and_save(ambient, 1);
         menu.change_and_save(ambient, -1);
-        let text = std::fs::read_to_string(home.join("darner-settings.txt")).unwrap();
+        let text = std::fs::read_to_string(home.join("justcity-settings.txt")).unwrap();
         assert!(text.lines().any(|line| line == "DARNER_AMBIENT=constant:0.25"), "{text}");
         // A launcher's choice back to NOT SET leaves no line of its own.
         let console = ITEMS.iter().position(|i| i.var == CONSOLE).expect("in the menu");
@@ -3238,7 +3238,7 @@ mod tests {
         menu.started = menu.values.clone();
         menu.change_and_save(console, 1);
         menu.change_and_save(console, -1);
-        let text = std::fs::read_to_string(home.join("darner-settings.txt")).unwrap();
+        let text = std::fs::read_to_string(home.join("justcity-settings.txt")).unwrap();
         assert!(!text.contains(CONSOLE), "{text}");
 
         // Every note fits the box and can be drawn.
@@ -3733,7 +3733,7 @@ mod tests {
     fn with_temp_settings_file<F: FnOnce(&std::path::Path)>(f: F) {
         let _guard = test_env_lock();
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("darner-settings.txt");
+        let file = dir.path().join("justcity-settings.txt");
         let prev_file = std::env::var_os("DARNER_MENU_FILE");
         let prev_home = std::env::var_os("DARNER_HOME");
         // SAFETY: serialized via `test_env_lock()`.
@@ -4343,7 +4343,7 @@ mod tests {
         }
         // The page turned to is not saved: every start opens on the first.
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("darner-settings.txt");
+        let file = dir.path().join("justcity-settings.txt");
         turn_to(&mut menu, "tools");
         menu.write_settings(&file).unwrap();
         assert!(!std::fs::read_to_string(&file).unwrap().contains(PAGE));

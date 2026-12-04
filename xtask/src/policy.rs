@@ -45,8 +45,12 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "the project's own logo, shown in the README (owner's picture, 2026-12-01)",
     ),
     (
-        "apps/darner/darner.ico",
-        "the project's own icon, built into darner.exe (owner's picture, 2026-12-01)",
+        "apps/darner/justcity.ico",
+        "JustCity's own icon, built into JustCity.exe (an original picture, 2026-12-04)",
+    ),
+    (
+        "docs/justcity-logo.png",
+        "JustCity's own logo, shown in the README (the icon's picture, 2026-12-04)",
     ),
     (
         "crates/darner-gpu/src/host.rs",

@@ -34,7 +34,7 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
-The project's own logo (`docs/darner-logo.png`) and icon (`apps/darner/darner.ico`) are the owner's
+The project's own logo (`docs/darner-logo.png`) and icon (`apps/darner/justcity.ico`) are the owner's
 pictures, not anything from a title, and are entered in `xtask/src/policy.rs` the same way.
 
 ## Where data lives

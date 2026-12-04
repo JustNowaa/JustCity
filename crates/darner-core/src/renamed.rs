@@ -32,7 +32,7 @@ pub fn new_names(text: &str) -> String {
 /// - `%LOCALAPPDATA%\victory` becomes `%LOCALAPPDATA%\darner` (moved whole, never copied, and
 ///   the old name is left as a link to it so an older exe still finds its files); when the
 ///   folder cannot be moved, the new name is made a link to the old folder instead;
-/// - `victory-settings.txt` is copied to `darner-settings.txt` with its names changed (the
+/// - `victory-settings.txt` is copied to `justcity-settings.txt` with its names changed (the
 ///   old file stays for an older exe).
 ///
 /// Call before any other thread is started and before anything reads a setting.
@@ -129,7 +129,7 @@ mod tests {
     fn an_old_settings_file_is_copied_once_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("victory-settings.txt");
-        let new = dir.path().join("darner-settings.txt");
+        let new = dir.path().join("justcity-settings.txt");
         std::fs::write(&old, "VICTORY_MENU_RES=4k\n").unwrap();
         carry_settings(dir.path());
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "DARNER_MENU_RES=4k\n");

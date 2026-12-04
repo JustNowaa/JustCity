@@ -5436,10 +5436,19 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
-    let evict_idle_ms = if over_budget {
+    let host_pressured = crate::residency::pressured();
+    let host_critical = crate::residency::critical_commit();
+    let evict_idle_ms = if over_budget || host_critical {
         3_000
     } else {
-        idle_ms.clamp(4_000, 15_000)
+        let sampled_floor = if crate::sampled::evict_on() {
+            static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *FLOOR.get_or_init(|| std::env::var("DARNER_SAMPLED_IDLE_MS").ok()
+                .and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(20_000).clamp(4_000, 120_000))
+        } else {
+            0
+        };
+        idle_ms.clamp(4_000, 15_000).max(sampled_floor)
     };
     let cutoff = record_frame_ring(frame, now_ms, evict_idle_ms);
     // (After the ring above, which a flush reads with the switch off too.)
@@ -5452,6 +5461,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
+            let (high, low, cap) = slot_pressure_limits((high, low, cap), over_budget, host_pressured, host_critical);
             let room_eff = texture_line(budget).saturating_sub(face_headroom_bytes());
             // Counted as the texture queue counts it, what is kept for card
             // copies of buffers and for render targets included: else the
@@ -5467,7 +5477,6 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             } else {
                 used.saturating_sub(crate::pool::texture_room())
             };
-            let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let align = count_kept
                 && texture_budget_limit().is_none()
                 && KINDS[1].load(Relaxed) + crate::tiles::given_total() >= texture_floor_bytes(Some(budget));
@@ -5532,6 +5541,32 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         NEXT_SLOT_MS.store(now_ms.saturating_add(slot_evict_backoff_ms(n, over_budget)), Relaxed);
     }
     (n, bytes)
+}
+
+/// Reserve more room for buffers and targets before Windows spills GPU
+/// allocations into a host that is already short of commit.
+#[cfg(windows)]
+fn slot_pressure_limits((high, low, cap): (u64, u64, u64), over: bool, pressured: bool, critical: bool) -> (u64, u64, u64) {
+    let (high, low) = if critical {
+        (high.min(60), low.min(50))
+    } else if pressured {
+        (high.min(70), low.min(60))
+    } else {
+        (high, low)
+    };
+    let cap = if over { cap.max(768 << 20) } else if critical { cap.max(512 << 20) } else { cap };
+    (high, low, cap)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn texture_eviction_marks_follow_host_pressure() {
+    let stock = (85, 75, 256 << 20);
+    assert_eq!(slot_pressure_limits(stock, false, false, false), stock);
+    assert_eq!(slot_pressure_limits(stock, false, true, false), (70, 60, 256 << 20));
+    assert_eq!(slot_pressure_limits(stock, false, true, true), (60, 50, 512 << 20));
+    assert_eq!(slot_pressure_limits(stock, true, true, true), (60, 50, 768 << 20));
+    assert_eq!(slot_pressure_limits((55, 47, 768 << 20), false, true, true), (55, 47, 768 << 20));
 }
 
 /// What a [`slot_evict`] pass asks for: the bytes to let go, how long and

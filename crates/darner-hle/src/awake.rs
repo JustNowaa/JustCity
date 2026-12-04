@@ -45,7 +45,7 @@ pub fn hold() -> Option<Awake> {
     };
 
     // What `powercfg /requests` shows as the reason.
-    let mut reason: Vec<u16> = "Darner: the title is running\0".encode_utf16().collect();
+    let mut reason: Vec<u16> = "JustCity: the title is running\0".encode_utf16().collect();
     let mut context = REASON_CONTEXT {
         Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
         ..Default::default()

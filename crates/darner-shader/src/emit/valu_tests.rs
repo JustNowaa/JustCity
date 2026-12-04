@@ -2372,7 +2372,7 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     for (name, body, exact) in bodies {
         let mut got: Vec<Vec<u32>> = Vec::new();
         let mut written = Vec::new();
-        for bits in [0, super::rdna::ALL] {
+        for bits in [0, super::rdna::EXACT_ALL] {
             lower::TEST_RDNA.set(Some(bits));
             let shader = build_valu_cs(&body);
             lower::TEST_RDNA.set(None);

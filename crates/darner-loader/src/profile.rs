@@ -78,7 +78,7 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
 
 fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
     std::thread::sleep(from.saturating_sub(start.elapsed()));
-    eprintln!("Darner: the profile begins");
+    eprintln!("JustCity: the profile begins");
     let mut threads: HashMap<u32, Thread> = HashMap::new();
     let mut chosen: Vec<u32> = Vec::new();
     let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
@@ -107,9 +107,9 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     }
     choose(&mut threads, &mut chosen);
     if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
-        eprintln!("Darner: the profile was not written: {e}");
+        eprintln!("JustCity: the profile was not written: {e}");
     } else {
-        eprintln!("Darner: the profile is in {file}");
+        eprintln!("JustCity: the profile is in {file}");
     }
 }
 

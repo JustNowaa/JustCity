@@ -28,6 +28,21 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+
+/// The size of a device-local texture block. Smaller blocks on small-RAM
+/// hosts make it possible to return more memory when idle textures leave.
+fn texture_block_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let default = if crate::residency::small_host_ram() { 16 } else { 64 };
+        std::env::var("DARNER_TEXTURE_BLOCK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(default).clamp(4, 64) << 20
+    })
+}
+
+fn small_texture_block_size() -> u64 {
+    texture_block_size().min(8 << 20)
+}
 const GROWTH_BACKOFF_MS: u64 = 500;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
@@ -52,8 +67,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
-    SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
+    let texture_limit = match (critical, pressure || host_low) {
+        (true, _) => 0,
+        (false, true) if ahead() == 0 => texture_limit.min(1),
+        _ => texture_limit,
+    };
+    SPARES.store(texture_limit, Ordering::Relaxed);
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
@@ -268,7 +288,9 @@ fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usi
 fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: bool) -> (usize, usize) {
     if critical {
         (0, 0)
-    } else if pressure || host_low {
+    } else if pressure {
+        (0, 1)
+    } else if host_low {
         (1, 1)
     } else {
         (texture_limit.min(STAGING_KEPT), BUFFERS_KEPT)
@@ -382,6 +404,16 @@ impl Ripe {
         let (started, finished) = crate::host::submissions();
         // Not more than are kept ([`room`]): they would go and be made again.
         Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
+    }
+
+    fn accepts(self, len: u64, block: u64) -> bool {
+        len > 0 && len <= if self.ahead > 0 { block } else { block / 2 }
+    }
+
+    fn card_texture_block(self, len: u64, preferred: u64) -> u64 {
+        // Preserve the original allocation range on the card. Sending
+        // larger textures to the parked pool would increase host pressure.
+        if self.accepts(len, preferred) { preferred } else { BLOCK }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -679,7 +711,7 @@ impl<B: Clone> Pool<B> {
     fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<Option<(usize, u64)>> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if !ripe.accepts(len, BLOCK) {
             return None;
         }
         self.rested(now);
@@ -818,7 +850,11 @@ impl<B: Clone> Pool<B> {
         retired
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
+    fn bytes(&self) -> u64 {
+        self.blocks.iter().flatten().map(|block| block.size).sum()
+    }
+
+    #[cfg(test)]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -1093,7 +1129,7 @@ static PARK_LESS: AtomicU64 = AtomicU64::new(0);
 static CARD_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// The card's bytes texture blocks may still take before the next texture
 /// pass weighs the card again ([`park_card_room`]): each block made takes
-/// [`BLOCK`] of it ([`card_block_allowed`]). The pass's word alone let one
+/// its size from it ([`card_block_allowed`]). The pass's word alone let one
 /// pass make blocks past the target, DXGI's figure lagging the blocks made.
 static CARD_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The card is over the park's target ([`park_card_target`]): no texture is
@@ -1114,11 +1150,11 @@ pub(crate) fn card_headroom(room: bool, memory: Option<[u64; 4]>, target: u64) -
 }
 
 /// Takes a block's bytes from `headroom` if it has them ([`CARD_HEADROOM`]).
-fn take_headroom(headroom: &AtomicU64) -> bool {
+fn take_headroom(headroom: &AtomicU64, bytes: u64) -> bool {
     headroom
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
             u64::MAX => Some(u64::MAX),
-            left if left >= BLOCK => Some(left - BLOCK),
+            left if left >= bytes => Some(left - bytes),
             _ => None,
         })
         .is_ok()
@@ -1144,8 +1180,8 @@ fn park_holes() -> bool {
 /// Whether a texture pass that found `room` (`crate::resource::room`) with
 /// the card at `memory` lets texture blocks be made on the card: room, and
 /// a block more keeps the card's use at or under `target`.
-pub(crate) fn card_may_grow(room: bool, memory: Option<[u64; 4]>, target: u64) -> bool {
-    room && memory.is_none_or(|[_, used, ..]| used.saturating_add(BLOCK) <= target)
+fn card_may_grow(room: bool, memory: Option<[u64; 4]>, target: u64, min_block: u64) -> bool {
+    room && memory.is_none_or(|[_, used, ..]| used.saturating_add(min_block) <= target)
 }
 
 /// The park's target with the room kept for buffer copies taken off, and never under 1 GiB.
@@ -1168,7 +1204,8 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
     // card's time went from 38 to 113 ms a frame and the game from 14.8 to 6.7 fps (runs
     // f-base and f-room80, 2026-12-01).
     let target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
-    CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
+    let min_block = if small_apart() { small_texture_block_size() } else { texture_block_size() };
+    CARD_ROOM.store(card_may_grow(room, memory, target, min_block), Ordering::Relaxed);
     CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
     CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
     refresh_park_shared_room(memory);
@@ -1291,7 +1328,7 @@ pub(crate) fn park_shared_room() -> bool {
 }
 
 fn park_block_allowed() -> bool {
-    PARK_SHARED_ROOM.load(Ordering::Relaxed) && take_headroom(&PARK_SHARED_HEADROOM)
+    PARK_SHARED_ROOM.load(Ordering::Relaxed) && take_headroom(&PARK_SHARED_HEADROOM, BLOCK)
 }
 
 /// Free bytes inside existing parked texture blocks.
@@ -1372,25 +1409,26 @@ pub(crate) fn parked_now() -> [u64; 2] {
 
 /// The parked pools' blocks and the bytes free in them; the card's texture
 /// blocks and the bytes free in them. For the park's line.
-pub(crate) fn park_blocks() -> [u64; 4] {
+pub(crate) fn park_blocks() -> [u64; 5] {
     let figures = |pools: [&'static Mutex<Pool<ID3D12Heap>>; 2]| {
-        let mut out = [0u64; 2];
+        let mut out = [0u64; 3];
         for pool in pools {
             let p = lock(pool);
             out[0] += p.blocks.iter().flatten().count() as u64;
             out[1] += p.free_bytes;
+            out[2] += p.bytes();
         }
         out
     };
-    let [pb, pf] = figures([&PARKED, &PARKED_SMALL]);
-    let [cb, cf] = figures([&TEXTURES, &SMALL]);
-    [pb, pf, cb, cf]
+    let [pb, pf, _] = figures([&PARKED, &PARKED_SMALL]);
+    let [cb, cf, bytes] = figures([&TEXTURES, &SMALL]);
+    [pb, pf, cb, cf, bytes]
 }
 
 /// A block of the card's memory for textures (`None`: refused, said).
-fn card_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+fn card_block(device: &ID3D12Device, bytes: u64) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK,
+        SizeInBytes: bytes,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
@@ -1534,8 +1572,8 @@ fn park_forced() -> bool {
 
 /// Whether a block of the card may be made for a texture now: always without
 /// [`park_on`]; with it, while the last texture pass said so.
-fn card_block_allowed() -> bool {
-    !park_on() || CARD_ROOM.load(Ordering::Relaxed) && take_headroom(&CARD_HEADROOM)
+fn card_block_allowed(bytes: u64) -> bool {
+    !park_on() || CARD_ROOM.load(Ordering::Relaxed) && take_headroom(&CARD_HEADROOM, bytes)
 }
 
 /// Whether a texture may go in a card hole now: always without
@@ -1731,8 +1769,8 @@ pub(crate) fn parked_texture_census() -> Option<BlockCensus> {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
-    let textures = (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * BLOCK;
-    let staging = lock(&STAGING).blocks.iter().flatten().map(|block| block.size).sum::<u64>();
+    let textures = lock(&TEXTURES).bytes() + lock(&SMALL).bytes();
+    let staging = lock(&STAGING).bytes();
     [textures >> 20, staging >> 20]
 }
 
@@ -1804,7 +1842,7 @@ fn stats() {
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
          they hold {} MB",
         c.blocks,
-        mb(c.blocks * BLOCK),
+        mb(c.bytes),
         mb(HELD.load(Ordering::Relaxed)),
         live.iter().map(|l| l[0]).sum::<u64>(),
         mb(c.free),
@@ -2022,8 +2060,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// in use against 5,839 MB with it off, the settled frame 12.5-13 fps
 /// (77-80 ms, the card about 93 % busy) against about 10 fps and 100 ms.
 /// No device loss. The texture queue was still just over its line (5,044
-/// against 4,579). Logs darner-play-20261128-202800 and
-/// darner-play-20261128-194556.
+/// against 4,579). Logs justcity-play-20261128-202800 and
+/// justcity-play-20261128-194556.
 fn small_placement() -> bool {
     // `DARNER_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
     if let Some(v) = crate::hot::over("DARNER_POOL_SMALL") {
@@ -2452,7 +2490,8 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (card, _) = pool_for(info.Alignment.max(1), small_apart());
+    let (card, small_pool) = pool_for(info.Alignment.max(1), small_apart());
+    let preferred = if small_pool { small_texture_block_size() } else { texture_block_size() };
     let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
     // With `DARNER_TEX_PARK=1` ([`park_on`]): a card block is made only
     // while the card has room; what fits no hole then is parked, whole.
@@ -2463,11 +2502,12 @@ pub(crate) unsafe fn texture(
         None
     } else {
         take_from_with_growth(card, len, align, Ripe::now, || {
-            if !card_block_allowed() {
+            let card_bytes = Ripe::now().card_texture_block(len, preferred);
+            if !card_block_allowed(card_bytes) {
                 PARK[PARK_CARD_REFUSED].fetch_add(1, Ordering::Relaxed);
                 return BlockGrowth::Deferred;
             }
-            BlockGrowth::Attempted(card_block(device).map(|heap| (heap, BLOCK)))
+            BlockGrowth::Attempted(card_block(device, card_bytes).map(|heap| (heap, card_bytes)))
         })
     };
     let parked = on_card.is_none() && park_on();
@@ -2514,10 +2554,12 @@ pub(crate) unsafe fn texture(
             give_back_to(&made, piece, small, pool);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
-            {
+            if crate::book::on() {
                 crate::book::made(&made, || "a texture in a block".into());
+                // SAFETY: plain query of the live heap holding the piece.
+                let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, bytes);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -2756,7 +2798,7 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
     let [made, made_bytes, refused, hole, admitted, not_parkable, pass_full, small, blocks_made, out_n, out_bytes, back_n, back_bytes, early_moved, early_other, deferred, flipped, card_refused, held, hole_shut, through, shared_refused] =
         grew;
     let [parked, parked_bytes] = parked_now();
-    let [park_blocks, park_free, card_blocks, card_free] = park_blocks();
+    let [park_blocks, park_free, card_blocks, card_free, card_bytes] = park_blocks();
     let mb = |b: u64| b >> 20;
     let (budget, used) = memory.map_or((0, 0), |[b, u, ..]| (b, u));
     tracing::info!(
@@ -2772,7 +2814,7 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         mb(budget),
         mb(park_card_target()),
         card_blocks,
-        mb(card_blocks * BLOCK),
+        mb(card_bytes),
         mb(card_free),
         parked,
         mb(parked_bytes),
@@ -3524,10 +3566,27 @@ mod tests {
     }
 
     #[test]
+    fn small_texture_heaps_charge_their_actual_size() {
+        let block = 16 << 20;
+        let ahead = Ripe { ahead: 1, ..Ripe::ALL };
+        assert_eq!(Ripe::ALL.card_texture_block(4 << 20, block), block);
+        assert_eq!(Ripe::ALL.card_texture_block(12 << 20, block), BLOCK);
+        assert_eq!(ahead.card_texture_block(12 << 20, block), block);
+        assert!(card_may_grow(true, Some([0, 0, 0, 0]), block, block));
+        let left = AtomicU64::new(block);
+        assert!(take_headroom(&left, 8 << 20));
+        assert!(!take_headroom(&left, block));
+        let mut pool = Pool::new(1);
+        assert!(pool.add_and_cut(7u64, block, 0, 4 << 20, 65536).is_some());
+        assert_eq!(pool.bytes(), block);
+        assert_eq!(pool.free_bytes, 12 << 20);
+    }
+
+    #[test]
     fn host_spare_budget_is_independent_of_vram_and_recovers() {
         assert_eq!(host_spares(SPARE_KEPT, false, false, false), (STAGING_KEPT, BUFFERS_KEPT));
         assert_eq!(host_spares(SPARE_KEPT, false, true, false), (1, 1));
-        assert_eq!(host_spares(SPARE_KEPT, true, false, false), (1, 1));
+        assert_eq!(host_spares(SPARE_KEPT, true, false, false), (0, 1));
         assert_eq!(host_spares(SPARE_KEPT, false, false, true), (0, 0));
         assert_eq!(host_spares(SPARE, false, false, false), (SPARE, BUFFERS_KEPT));
     }
@@ -4003,13 +4062,13 @@ mod tests {
     fn card_blocks_grow_only_with_room_and_under_the_target() {
         let target = 9600 << 20;
         let at = |used: u64| Some([10_800 << 20, used, 0, 0]);
-        assert!(card_may_grow(true, at(8000 << 20), target));
-        assert!(card_may_grow(true, at(target - BLOCK), target));
-        assert!(!card_may_grow(true, at(target - BLOCK + 1), target));
-        assert!(!card_may_grow(false, at(1 << 30), target));
+        assert!(card_may_grow(true, at(8000 << 20), target, BLOCK));
+        assert!(card_may_grow(true, at(target - BLOCK), target, BLOCK));
+        assert!(!card_may_grow(true, at(target - BLOCK + 1), target, BLOCK));
+        assert!(!card_may_grow(false, at(1 << 30), target, BLOCK));
         // No figures from the system: the room alone.
-        assert!(card_may_grow(true, None, target));
-        assert!(!card_may_grow(false, None, target));
+        assert!(card_may_grow(true, None, target, BLOCK));
+        assert!(!card_may_grow(false, None, target, BLOCK));
     }
 
     #[test]
@@ -4019,18 +4078,18 @@ mod tests {
         // 3.5 blocks under the target: three blocks, then none until the
         // next pass weighs the card again.
         let headroom = AtomicU64::new(card_headroom(true, at(target - 7 * BLOCK / 2), target));
-        assert!(take_headroom(&headroom));
-        assert!(take_headroom(&headroom));
-        assert!(take_headroom(&headroom));
-        assert!(!take_headroom(&headroom));
+        assert!(take_headroom(&headroom, BLOCK));
+        assert!(take_headroom(&headroom, BLOCK));
+        assert!(take_headroom(&headroom, BLOCK));
+        assert!(!take_headroom(&headroom, BLOCK));
         assert_eq!(headroom.load(Ordering::Relaxed), BLOCK / 2);
         // Over the target, or no room: none.
         assert_eq!(card_headroom(true, at(target + 1), target), 0);
         assert_eq!(card_headroom(false, at(1 << 30), target), 0);
-        assert!(!take_headroom(&AtomicU64::new(0)));
+        assert!(!take_headroom(&AtomicU64::new(0), BLOCK));
         // No figures from the system: the room alone, unbounded.
         let unbounded = AtomicU64::new(card_headroom(true, None, target));
-        assert!((0..1000).all(|_| take_headroom(&unbounded)));
+        assert!((0..1000).all(|_| take_headroom(&unbounded, BLOCK)));
     }
 
     #[test]

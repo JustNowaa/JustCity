@@ -263,7 +263,7 @@ fn changed_copy(exe: &Path) -> String {
 /// is what the Series X 2560x1440 picture (`1440`, `1080to1440`) needs, with DLSS on or off,
 /// so "DLSS off", as this said before, did not help (#1300).
 const WITHOUT_THE_1440P_PATCH: &str = "The 2560x1440 picture needs that file, with DLSS on or off. Without it, \
-     set SERIES X PICTURE to 3840X2160 (`DARNER_MENU_RES=4k` in darner-settings.txt) or CONSOLE to SERIES S: \
+     set SERIES X PICTURE to 3840X2160 (`DARNER_MENU_RES=4k` in justcity-settings.txt) or CONSOLE to SERIES S: \
      those start with this file, though DLSS may then leave the game's own upscaling in place.";
 
 fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
@@ -820,6 +820,14 @@ pub fn run(
             }
         }
     }
+    // Opt-in RAGE 9 LOD, culling, shadow, volumetric, and foliage distance switches
+    // (`DARNER_LOD_SCALE`, `DARNER_SMALL_CULL`, `DARNER_VEHICLE_LOD_BIAS`, etc.; all off by default).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { darner_loader::detail::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -837,7 +845,7 @@ pub fn run(
     // would otherwise save no picture and say nothing.
     #[cfg(not(feature = "diagnostics"))]
     if std::env::var_os("DARNER_CAPTURE").is_some() {
-        eprintln!("Darner: DARNER_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
+        eprintln!("JustCity: DARNER_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
     }
     quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
@@ -991,7 +999,7 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("Nowa: title+{rva:#x} = {value:#x}");
+                    eprintln!("JustCity: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
                 }
             }
@@ -1029,7 +1037,7 @@ fn timers(base: usize, size: usize) {
                 })
                 .collect();
             eprintln!(
-                "Nowa: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
+                "JustCity: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
                 start.elapsed().as_millis(),
                 u32_at(FRAME_US),
                 u32_at(LIMITER_ON) & 0xff,
@@ -1063,11 +1071,11 @@ fn quiet_title_watchdog(base: usize, size: usize) {
     // SAFETY: inside the mapped image (checked above); code is readable.
     let found = unsafe { std::slice::from_raw_parts((base + TRAP) as *const u8, TRAP_BYTES.len()) };
     if found != TRAP_BYTES {
-        eprintln!("Nowa: the title's watchdog was not found where it is in the image this was made for: left alone");
+        eprintln!("JustCity: the title's watchdog was not found where it is in the image this was made for: left alone");
         return;
     }
     eprintln!(
-        "Darner: the title's 30 s watchdog is told to quit, so a long stall is not ended as a crash at +0x23cf683 \
+        "JustCity: the title's 30 s watchdog is told to quit, so a long stall is not ended as a crash at +0x23cf683 \
          (DARNER_TITLE_WATCHDOG=1: left alone)"
     );
     let flag = base + QUIT;
@@ -1080,7 +1088,7 @@ fn quiet_title_watchdog(base: usize, size: usize) {
         }
     });
     if let Err(error) = started {
-        eprintln!("Nowa: the title's watchdog could not be told to quit: {error}");
+        eprintln!("JustCity: the title's watchdog could not be told to quit: {error}");
     }
 }
 

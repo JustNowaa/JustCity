@@ -30,7 +30,7 @@ pub(crate) enum Outcome {
 }
 
 /// The steps of a preload, as the window names them.
-const STEPS: [&str; 3] = ["Translating shaders", "Building pipelines", "Storing them for loading"];
+const STEPS: [&str; 3] = ["Shader'lar çevriliyor", "Pipeline'lar derleniyor", "Yükleme için kaydediliyor"];
 
 #[derive(Clone)]
 struct Progress {
@@ -115,20 +115,20 @@ fn time_left(p: &Progress, now: Instant) -> Option<String> {
         return None;
     }
     let left = secs * (p.total - p.done) as f64 / p.done as f64;
-    Some(if left < 90.0 { "about a minute left".to_owned() } else { format!("about {:.0} min left", left / 60.0) })
+    Some(if left < 90.0 { "yaklaşık 1 dk kaldı".to_owned() } else { format!("yaklaşık {:.0} dk kaldı", left / 60.0) })
 }
 
 /// The lines of the window for `p`: the step, and the count under the bar.
 fn lines(p: &Progress, now: Instant) -> (String, String) {
     if p.step == 0 {
-        return ("Getting started".to_owned(), "Reading what is already made".to_owned());
+        return ("Başlıyor".to_owned(), "Önceden yapılanlar okunuyor".to_owned());
     }
-    let step = format!("Step {} of {}: {}", p.step, STEPS.len(), STEPS[p.step - 1]);
+    let step = format!("Adım {}/{}: {}", p.step, STEPS.len(), STEPS[p.step - 1]);
     if p.total == 0 {
-        return (step, "Counting".to_owned());
+        return (step, "Sayılıyor".to_owned());
     }
-    let what = if p.step == 1 { "files" } else { "pipelines" };
-    let mut count = format!("{} of {} {what}  ({} %)", grouped(p.done), grouped(p.total), p.done * 100 / p.total);
+    let what = if p.step == 1 { "dosya" } else { "pipeline" };
+    let mut count = format!("{} / {} {what}  (%{})", grouped(p.done), grouped(p.total), p.done * 100 / p.total);
     if let Some(left) = time_left(p, now) {
         count.push_str("  ");
         count.push_str(&left);
@@ -219,15 +219,15 @@ mod window {
     const fn rgb(r: u32, g: u32, b: u32) -> u32 {
         r | g << 8 | b << 16
     }
-    const BACK: u32 = rgb(13, 20, 15);
-    const TRACK: u32 = rgb(30, 42, 34);
-    const GREEN: u32 = rgb(84, 210, 58);
-    const GREEN_HOT: u32 = rgb(120, 232, 92);
-    const WHITE: u32 = rgb(240, 246, 241);
-    const SOFT: u32 = rgb(160, 182, 167);
-    const DIM: u32 = rgb(122, 142, 128);
-    const EDGE: u32 = rgb(70, 92, 76);
-    const INK: u32 = rgb(8, 22, 10);
+    const BACK: u32 = rgb(20, 10, 38);
+    const TRACK: u32 = rgb(48, 28, 74);
+    const GREEN: u32 = rgb(255, 72, 160);
+    const GREEN_HOT: u32 = rgb(255, 150, 70);
+    const WHITE: u32 = rgb(250, 244, 250);
+    const SOFT: u32 = rgb(200, 170, 205);
+    const DIM: u32 = rgb(150, 125, 160);
+    const EDGE: u32 = rgb(110, 70, 130);
+    const INK: u32 = rgb(30, 8, 40);
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -296,7 +296,7 @@ mod window {
             fill(dc, &RECT { left: 0, top: 0, right: client.right, bottom: scaled(3) }, GREEN);
             SetBkMode(dc, 1);
             let right = SIZE.0 - MARGIN;
-            text(dc, "Preparing shaders", [MARGIN, 20, right, 52], 24, 600, WHITE, DT_LEFT);
+            text(dc, "JustCity: shader'lar hazırlanıyor", [MARGIN, 20, right, 52], 24, 600, WHITE, DT_LEFT);
             text(dc, &step, [MARGIN, 58, right, 80], 15, 400, SOFT, DT_LEFT);
             let bar = rect([MARGIN, 92, right, 104]);
             fill(dc, &bar, TRACK);
@@ -305,11 +305,11 @@ mod window {
                 fill(dc, &RECT { right: bar.left + width as i32, ..bar }, GREEN);
             }
             text(dc, &count, [MARGIN, 114, right, 136], 15, 400, WHITE, DT_LEFT);
-            text(dc, "Built once, so the game does not stop to make them while you play.", [MARGIN, 150, right, 170], 13, 400, DIM, DT_LEFT);
-            text(dc, "Play now keeps what is built; the rest is made as the game needs it.", [MARGIN, 170, right, 190], 13, 400, DIM, DT_LEFT);
+            text(dc, "Bir kere yapılır, oyun oynarken bunları yapmak için durmasın diye.", [MARGIN, 150, right, 170], 13, 400, DIM, DT_LEFT);
+            text(dc, "Şimdi oyna: yapılanlar kalır, kalanlar oyunda gerektikçe yapılır.", [MARGIN, 170, right, 190], 13, 400, DIM, DT_LEFT);
             let play = rect(PLAY);
             fill(dc, &play, if hover == 1 { GREEN_HOT } else { GREEN });
-            text(dc, "Play now", PLAY, 15, 600, INK, DT_CENTER | DT_VCENTER);
+            text(dc, "Şimdi oyna", PLAY, 15, 600, INK, DT_CENTER | DT_VCENTER);
             let quit = rect(QUIT);
             if hover == 2 {
                 fill(dc, &quit, TRACK);
@@ -317,7 +317,7 @@ mod window {
             let edge = CreateSolidBrush(EDGE);
             FrameRect(dc, &quit, edge);
             DeleteObject(edge);
-            text(dc, "Quit", QUIT, 15, 400, SOFT, DT_CENTER | DT_VCENTER);
+            text(dc, "Çık", QUIT, 15, 400, SOFT, DT_CENTER | DT_VCENTER);
         }
     }
 
@@ -413,7 +413,7 @@ mod window {
             AdjustWindowRect(&mut r, style, 0);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
-            let title = wide("Nowa");
+            let title = wide("JustCity");
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),
@@ -486,15 +486,15 @@ mod tests {
         assert_eq!(grouped(1000000), "1,000,000");
         let now = Instant::now();
         let p = Progress { step: 0, done: 0, total: 0, since: None };
-        assert_eq!(lines(&p, now).0, "Getting started");
+        assert_eq!(lines(&p, now).0, "Başlıyor");
         let since = now.checked_sub(std::time::Duration::from_secs(600));
         let p = Progress { step: 2, done: 21000, total: 84000, since };
         let (step, count) = lines(&p, now);
-        assert_eq!(step, "Step 2 of 3: Building pipelines");
-        assert_eq!(count, "21,000 of 84,000 pipelines  (25 %)  about 30 min left");
+        assert_eq!(step, "Adım 2/3: Pipeline'lar derleniyor");
+        assert_eq!(count, "21,000 / 84,000 pipeline  (%25)  yaklaşık 30 dk kaldı");
         // too early to say
         let p = Progress { step: 2, done: 100, total: 84000, since: now.checked_sub(std::time::Duration::from_secs(2)) };
-        assert_eq!(lines(&p, now).1, "100 of 84,000 pipelines  (0 %)");
+        assert_eq!(lines(&p, now).1, "100 / 84,000 pipeline  (%0)");
     }
 }
 

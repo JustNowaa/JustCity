@@ -4,7 +4,7 @@
 //! there is to start. What `scripts\play-nvidia.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
-//! settings the F1 menu saves (`darner-settings.txt`), the logs and NVIDIA's
+//! settings the F1 menu saves (`justcity-settings.txt`), the logs and NVIDIA's
 //! files are kept under `%LOCALAPPDATA%\darner`, where the caches and the
 //! saves already are.
 //!
@@ -37,6 +37,20 @@ use anyhow::{Context, Result};
 
 /// The title's executable, looked for beside this program.
 const GAME: &str = "game_scarlett_master.exe";
+
+/// Nowa: a file beside this program whose first line is the path of the title's
+/// executable ([`GAME`]), for a program kept in a folder of its own.
+const GAME_PATH_FILE: &str = "oyun-yolu.txt";
+
+/// The path [`GAME_PATH_FILE`] beside `here` names, if it is there.
+fn game_path_file(here: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(here.join(GAME_PATH_FILE)).ok()?;
+    let line = text
+        .lines()
+        .map(|l| l.trim_start_matches('\u{feff}').trim().trim_matches('"').trim())
+        .find(|l| !l.is_empty())?;
+    Some(PathBuf::from(line))
+}
 
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
@@ -169,7 +183,39 @@ const SETTINGS: &[(&str, &str)] = &[
     // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
     // The device losses that kept this off are where the switch is read.
     // Off again (2026-11-28): with it on, trees flashed in and out in play.
-    ("DARNER_POOL_SMALL", "0"),
+    // Nowa (2026-12-04): on again, as upstream 47ce3bf has it with a discrete NVIDIA card
+    // (about 2.4 GB less on the card at its bench); our 6 GB card sits at 5.3-5.8 GB.
+    // `--set DARNER_POOL_SMALL=0` if trees flash.
+    ("DARNER_POOL_SMALL", "1"),
+    // Nowa (2026-12-04), a recorded Vice City frame replayed on the RTX 4050, in pairs:
+    // upstream de329bf's translator levers with wide loads (511, its default) +1.06 ms,
+    // without them (447) -1.61 ms; with DARNER_FLOAT_FAST=7 (#295) -2.09 ms, =23
+    // -3.48 ms (58.9 -> 55.4 ms), the same picture each time. 23 is not exact (0 times an
+    // infinity gives no number): `--set DARNER_FLOAT_FAST=7` if dark or white dots show.
+    ("DARNER_SHADER_OPT", "447"),
+    ("DARNER_FLOAT_FAST", "23"),
+    // Nowa (2026-12-04): the first start of a new exe, and a start whose shader cache has no
+    // pipelines made (after a translator change), preload in the preload window before the
+    // game, as the user asked ("açılışta önce shader ve pipeline derleme penceresi gelsin").
+    ("DARNER_FIRST_START_PRELOAD", "1"),
+    // Nowa: fewer group waits (in-game A/B on the RTX 4050: about 2.8 ms a frame).
+    ("DARNER_GROUP_WAITS", "ended"),
+    // Nowa: the title's own detail settings at their cheapest (crates/darner-loader/src/detail.rs,
+    // upstream PR #95): what D:\gta6\Nowa-Hepsi.cmd set, the user's "highest fps" choice of
+    // 2026-12-04. An empty line of the same name in justcity-settings.txt turns one off.
+    ("DARNER_LOD_SCALE", "0.35"),
+    ("DARNER_SMALL_CULL", "2.5"),
+    ("DARNER_VEHICLE_LOD_BIAS", "0.5"),
+    ("DARNER_SHADOW_CASCADES", "2"),
+    ("DARNER_LOW_SHADOWS", "1024"),
+    ("DARNER_GRASS_SHADOWS", "0"),
+    ("DARNER_SHADOW_EXTRAS", "0"),
+    ("DARNER_LOW_VOLUMETRIC", "1"),
+    ("DARNER_VOLUMETRIC_QUALITY", "0"),
+    ("DARNER_TREE_TESS", "0"),
+    ("DARNER_TREE_QUALITY", "0"),
+    ("DARNER_FOLIAGE_TIER", "0"),
+    ("DARNER_TESS_LOW", "1"),
     ("DARNER_TABLED_REREAD", "1"),
     ("DARNER_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
@@ -677,12 +723,12 @@ fn home() -> Result<PathBuf> {
     Ok(PathBuf::from(base).join("darner"))
 }
 
-/// `darner pads`: the pad settings `darner-settings.txt` holds (`DARNER_PAD_BUTTONS`,
+/// `darner pads`: the pad settings `justcity-settings.txt` holds (`DARNER_PAD_BUTTONS`,
 /// `DARNER_GENERIC_PADS`, `DARNER_DUALSENSE`) put into the environment, as a start puts them,
 /// so it shows what the game will read. One already in the environment is kept.
 pub fn pad_settings() {
     let Ok(home) = home() else { return };
-    let text = std::fs::read_to_string(home.join("darner-settings.txt")).unwrap_or_default();
+    let text = std::fs::read_to_string(home.join("justcity-settings.txt")).unwrap_or_default();
     // The last line of a setting wins, as at a start.
     for (k, v) in parse_menu(&text).into_iter().rev() {
         let pads = k.starts_with("DARNER_PAD_") || k == "DARNER_GENERIC_PADS" || k == "DARNER_DUALSENSE";
@@ -876,7 +922,7 @@ fn migrated(text: &str) -> Option<(String, Vec<String>)> {
 /// Brings the settings file up to this build's version, once: the switches of
 /// file that are not the player's own choices ([`players_own`]) are taken out, if the
 /// player says yes ([`ask_reset`]), so the build's defaults apply, the file as it was kept beside it
-/// (`darner-settings.txt.before-v1`). What to tell the player. A file that
+/// (`justcity-settings.txt.before-v1`). What to tell the player. A file that
 /// cannot be read or written is left alone.
 fn migrate_settings(file: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
@@ -893,7 +939,7 @@ fn migrate_settings(file: &Path) -> Vec<String> {
         return vec!["Settings kept as they are (the recommended defaults of this version were declined).".to_owned()];
     }
     if !gone.is_empty() {
-        let backup = file.with_file_name(format!("darner-settings.txt.before-v{SETTINGS_VERSION}"));
+        let backup = file.with_file_name(format!("justcity-settings.txt.before-v{SETTINGS_VERSION}"));
         if !backup.exists() && std::fs::write(&backup, &text).is_err() {
             return Vec::new();
         }
@@ -905,7 +951,7 @@ fn migrate_settings(file: &Path) -> Vec<String> {
         return Vec::new();
     }
     let mut said = vec![format!(
-        "Settings updated for this version: {} engine switch line(s) were removed so the tested defaults apply (your file as it was: darner-settings.txt.before-v{SETTINGS_VERSION}):",
+        "Settings updated for this version: {} engine switch line(s) were removed so the tested defaults apply (your file as it was: justcity-settings.txt.before-v{SETTINGS_VERSION}):",
         gone.len()
     )];
     said.extend(gone.iter().map(|l| format!("  {l}")));
@@ -921,7 +967,7 @@ fn ask_reset(gone: &[String]) -> bool {
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW};
         let mut text = String::from(
-            "This version of Nowa changes how textures and video memory are handled, and its built-in engine settings are the ones tested to work best with it.\n\nYour settings file has engine switches from an earlier version, or set by hand, that would override them:\n\n",
+            "This version of JustCity changes how textures and video memory are handled, and its built-in engine settings are the ones tested to work best with it.\n\nYour settings file has engine switches from an earlier version, or set by hand, that would override them:\n\n",
         );
         for line in gone.iter().take(24) {
             text.push_str("    ");
@@ -932,10 +978,10 @@ fn ask_reset(gone: &[String]) -> bool {
             text.push_str(&format!("    ... and {} more\n", gone.len() - 24));
         }
         text.push_str(
-            "\nRecommended: remove these lines so the tested defaults apply. Your picture, texture quality, video memory limit, frame generation, controls and stats panel choices are kept, and your file as it was is saved as darner-settings.txt.before-v2.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
+            "\nRecommended: remove these lines so the tested defaults apply. Your picture, texture quality, video memory limit, frame generation, controls and stats panel choices are kept, and your file as it was is saved as justcity-settings.txt.before-v2.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
         );
         let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (text, caption) = (wide(&text), wide("Nowa: recommended settings"));
+        let (text, caption) = (wide(&text), wide("JustCity: recommended settings"));
         // SAFETY: both strings are NUL-terminated and live through the call; no owner window.
         let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
         answer == IDYES
@@ -946,6 +992,50 @@ fn ask_reset(gone: &[String]) -> bool {
         false
     }
 }
+
+/// JustCity: the keys of the pipelines the author's own play drew with (hashes only, no code
+/// of the title's), for a home that has no list of its own yet: a first start then makes
+/// them while the game loads instead of when a draw first wants one (a stutter each). The
+/// keys are the same on every PC for the same title version and this translator.
+const EARLY_LIST: &str = include_str!("justcity-early-pipelines.txt");
+
+/// Writes [`EARLY_LIST`] as the home's early list when it has none. As far as it goes.
+fn seed_early_list(home: &Path) {
+    if std::env::var_os("DARNER_CACHE_DIR").is_some() {
+        return;
+    }
+    let dir = home.join("cache").join("pipelines");
+    let file = dir.join("early-pipelines.txt");
+    if !file.exists() && std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(&file, EARLY_LIST);
+    }
+}
+
+/// JustCity: the settings a start has before the player saves any in F1, as if the menu's
+/// file held them (the author's own, 2026-12-04, on an RTX 4050 6 GB at 1440p): the Series S
+/// picture at 720 lines, DLSS quality to 1440p, medium textures, frame generation 2x where the
+/// card has one, mouse and keyboard. A line of the same name in the player's file wins.
+const BASE_MENU: &[(&str, &str)] = &[
+    ("DARNER_MENU_RES", "1080to1440"),
+    ("DARNER_MENU_CONSOLE", "series-s"),
+    ("DARNER_MENU_S_RES", "720"),
+    ("DARNER_MENU_DLSS", "quality"),
+    ("DARNER_DLSS_PRESET", "auto"),
+    ("DARNER_TEXTURE_QUALITY", "medium"),
+    ("DARNER_MENU_PRESET", "custom"),
+    ("DARNER_MENU_FG_TYPE", "auto"),
+    ("DARNER_MENU_FRAMEGEN", "2"),
+    ("DARNER_MENU_FPS", "1000"),
+    ("DARNER_SHARPEN", "0.5"),
+    ("DARNER_SHADOW_LIFT", "0.03"),
+    ("DARNER_PROBE_NEUTRAL", "0.3"),
+    ("DARNER_INPLACE_VIEW", "1"),
+    ("DARNER_MNK", "1"),
+    ("DARNER_MOUSE_CAPTURE", "1"),
+    ("DARNER_AMBIENT", ""),
+    ("DARNER_AMBIENT_SPECULAR", ""),
+    ("DARNER_AMBIENT_AIR", ""),
+];
 
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
@@ -1185,7 +1275,7 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 
 /// The start of the built-in launcher's log names (scripts\play-nvidia.ps1's
 /// are `darner-nvidia-<date>-<time>.log`, kept apart from these).
-const LOG_PREFIX: &str = "darner-play-";
+const LOG_PREFIX: &str = "justcity-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -1232,7 +1322,7 @@ fn offer_dlss(picked: bool) {
     }
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No NVIDIA files: running without DLSS and frame generation (`darner get-dlss` fetches them).");
+        println!("No NVIDIA files: running without DLSS and frame generation (`JustCity get-dlss` fetches them).");
         return;
     }
     println!("NVIDIA's DLSS and frame generation files are not on this PC yet. They are NVIDIA's own,");
@@ -1243,8 +1333,8 @@ fn offer_dlss(picked: bool) {
     let _ = std::io::stdin().read_line(&mut answer);
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
-        let _ = std::fs::write(&declined, "asked once; `darner get-dlss` fetches them\r\n");
-        println!("Not downloaded. `darner get-dlss` does it later; the title runs with its own upscaling.");
+        let _ = std::fs::write(&declined, "asked once; `JustCity get-dlss` fetches them\r\n");
+        println!("Not downloaded. `JustCity get-dlss` does it later; the title runs with its own upscaling.");
     } else if let Err(e) = fetch(&to) {
         println!("{e:#}");
     }
@@ -1282,7 +1372,7 @@ fn offer_fsr(card: &str) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No AMD FSR 3 files: frame generation stays off on this card (`darner get-fsr` fetches them).");
+        println!("No AMD FSR 3 files: frame generation stays off on this card (`JustCity get-fsr` fetches them).");
         return;
     }
     if card.is_empty() {
@@ -1299,8 +1389,8 @@ fn offer_fsr(card: &str) {
     let _ = std::io::stdin().read_line(&mut answer);
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
-        let _ = std::fs::write(&declined, "asked once; `darner get-fsr` fetches them\r\n");
-        println!("Not downloaded. `darner get-fsr` does it later; the title runs without frame generation.");
+        let _ = std::fs::write(&declined, "asked once; `JustCity get-fsr` fetches them\r\n");
+        println!("Not downloaded. `JustCity get-fsr` does it later; the title runs without frame generation.");
     } else if let Err(e) = fetch_fsr(&to) {
         println!("{e:#}");
     }
@@ -1367,7 +1457,7 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
     println!("MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT licence, about 5 MB),");
     println!("unlocks it on RTX 20 and 30 cards. NVIDIA does not support that, and it was not tested with");
-    println!("this game. On, it is downloaded now and loaded by darner.exe at every start with DLSS frame");
+    println!("this game. On, it is downloaded now and loaded by JustCity.exe at every start with DLSS frame");
     println!("generation on or ready; F1, MFG UNLOCKER turns it off again. Off, the game uses AMD's FSR 3");
     println!("frame generation (2x) on this card.");
     print!("Turn MFG Unlocker on? [y/N] ");
@@ -1574,7 +1664,7 @@ fn read_shader_model(text: &str) -> Option<((u32, u32), Option<String>)> {
 
 /// Runs the fetcher: Microsoft's D3D12Core.dll from nuget.org into `to`.
 fn fetch_d3d12(to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("creating {} (beside darner.exe)", to.display()))?;
+    std::fs::create_dir_all(to).with_context(|| format!("creating {} (beside JustCity.exe)", to.display()))?;
     let script = std::env::temp_dir().join(format!("darner-get-d3d12-{}.ps1", std::process::id()));
     std::fs::write(&script, FETCH_D3D12).with_context(|| format!("writing {}", script.display()))?;
     let status = std::process::Command::new("powershell.exe")
@@ -1680,7 +1770,7 @@ fn check_shader_model() -> Result<()> {
     }
     if found.is_some_and(|found| found >= needed) {
         println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
-        println!("`darner get-d3d12` fetches Microsoft's newer runtime later.");
+        println!("`JustCity get-d3d12` fetches Microsoft's newer runtime later.");
         return Ok(());
     }
     // No answer either way: the start goes on, as it always did, and the host's log says why.
@@ -1696,7 +1786,7 @@ fn check_shader_model() -> Result<()> {
         if to.join("D3D12Core.dll").is_file() {
             runtime_in_place_advice(crate::windows_build())
         } else {
-            "`darner get-d3d12` fetches Microsoft's newer runtime into D3D12 beside darner.exe; \
+            "`JustCity get-d3d12` fetches Microsoft's newer runtime into D3D12 beside JustCity.exe; \
              or use Windows 11"
                 .to_owned()
         }
@@ -1711,12 +1801,12 @@ fn check_shader_model() -> Result<()> {
 fn runtime_in_place_advice(build: Option<u32>) -> String {
     match build {
         Some(build) if build < 22000 => format!(
-            "Microsoft's newer runtime is in place (D3D12 beside darner.exe), and this Windows 10 \
+            "Microsoft's newer runtime is in place (D3D12 beside JustCity.exe), and this Windows 10 \
              (build {build}) did not take it. Windows 10 loads it from version 1909 with its updates \
              (build 18363.1350, or 19041.789 for 2004 and 20H2; 1809 and LTSC 2019 not at all): \
              update Windows (Windows Update), or the graphics driver"
         ),
-        _ => "Microsoft's newer runtime is in place (D3D12 beside darner.exe), so it is the graphics \
+        _ => "Microsoft's newer runtime is in place (D3D12 beside JustCity.exe), so it is the graphics \
               driver: update it, or use Windows 11"
             .to_owned(),
     }
@@ -1878,13 +1968,20 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = match &o.exe {
         Some(exe) => exe.clone(),
-        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
-            format!(
-                "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`darner play <path to {GAME}>`)",
-                here.display()
-            )
-        })?,
+        // Nowa: or the path written in `oyun-yolu.txt` beside this program (its first line),
+        // so that the program can sit in a folder of its own and still start with a double click.
+        None => [here.join(GAME), PathBuf::from(GAME)]
+            .into_iter()
+            .chain(game_path_file(&here))
+            .find(|p| p.is_file())
+            .with_context(|| {
+                format!(
+                    "no {GAME} beside this program ({}) and none named in {GAME_PATH_FILE} there: put the program \
+                     into your own dump's folder, write the path of {GAME} into {GAME_PATH_FILE} beside it, \
+                     or name the title's executable (`darner play <path to {GAME}>`)",
+                    here.display()
+                )
+            })?,
     };
     anyhow::ensure!(exe.is_file(), "no {}", exe.display());
     let exe =
@@ -1899,11 +1996,19 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    let menu_file = home.join("darner-settings.txt");
+    seed_early_list(&home);
+    let menu_file = home.join("justcity-settings.txt");
+    // JustCity: a home from before the name change keeps its settings (the old file stays).
+    let earlier = home.join("darner-settings.txt");
+    if !menu_file.exists() && earlier.is_file() {
+        let _ = std::fs::copy(&earlier, &menu_file);
+    }
     for line in migrate_settings(&menu_file) {
         println!("{line}");
     }
-    let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // JustCity: its own picture settings first (BASE_MENU); every line the player's file has wins.
+    let mut menu: Vec<(String, String)> = BASE_MENU.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    menu.extend(parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default()));
     // Safe start: Shift held while starting leaves the saved picture choices out of this
     // start (the file is not changed), so a choice the PC cannot run (4K with hardware
     // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
@@ -1992,7 +2097,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
     let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
     if warmup_mark.is_some() {
-        println!("First start of this version of darner.exe: preloading shaders before the game starts.");
+        println!("First start of this version of JustCity.exe: preloading shaders before the game starts.");
         println!("This can take a while and is recorded once it succeeds.");
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
@@ -2005,7 +2110,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         String::new()
     } else {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
-        format!("# beside darner.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
+        format!("# beside JustCity.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
     let note_lines: String = no_dlss_note.lines().map(|l| format!("# {l}\n")).collect();
     for l in no_dlss_note.lines() {
@@ -2085,7 +2190,7 @@ pub(crate) fn apply_defaults() {
     }
     use clap::Parser;
     let Ok(home) = home() else { return };
-    let menu = parse_menu(&std::fs::read_to_string(home.join("darner-settings.txt")).unwrap_or_default());
+    let menu = parse_menu(&std::fs::read_to_string(home.join("justcity-settings.txt")).unwrap_or_default());
     let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, None);
     // SAFETY: before anything else is set up: no other thread of ours runs yet.
     unsafe {

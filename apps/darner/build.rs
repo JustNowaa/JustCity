@@ -17,7 +17,7 @@
 //! there: loaded before `main`, it reads the 614 the static starts with, which
 //! is the version the `D3D12` folder holds.
 //!
-//! The program's icon (`darner.ico` beside this file, when there is one) goes in as a compiled
+//! The program's icon (`justcity.ico` beside this file, when there is one) goes in as a compiled
 //! resource file written here, so no resource compiler is needed. It is the icon of the file
 //! in Explorer and on the taskbar; a launcher that starts darner.exe shows its own.
 fn main() {
@@ -38,17 +38,17 @@ fn main() {
         }
     }
 }
-/// Writes `darner.ico` as a `.res` (an empty first entry, each picture as RT_ICON, then the
+/// Writes `justcity.ico` as a `.res` (an empty first entry, each picture as RT_ICON, then the
 /// RT_GROUP_ICON that lists them) and hands it to the linker.
 fn icon() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-    let file = std::path::Path::new(&dir).join("darner.ico");
+    let file = std::path::Path::new(&dir).join("justcity.ico");
     println!("cargo:rerun-if-changed={}", file.display());
     let Ok(ico) = std::fs::read(&file) else { return };
     let word = |at: usize| u16::from_le_bytes([ico[at], ico[at + 1]]) as usize;
     let long = |at: usize| u32::from_le_bytes([ico[at], ico[at + 1], ico[at + 2], ico[at + 3]]) as usize;
     if ico.len() < 6 || word(0) != 0 || word(2) != 1 || ico.len() < 6 + 16 * word(4) {
-        println!("cargo:warning=darner.ico is not an icon file: no icon");
+        println!("cargo:warning=justcity.ico is not an icon file: no icon");
         return;
     }
     fn entry(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
@@ -74,7 +74,7 @@ fn icon() {
         let at = 6 + 16 * i;
         let (size, offset) = (long(at + 8), long(at + 12));
         let Some(picture) = ico.get(offset..offset + size) else {
-            println!("cargo:warning=darner.ico is cut short: no icon");
+            println!("cargo:warning=justcity.ico is cut short: no icon");
             return;
         };
         entry(&mut res, 3, i as u16 + 1, picture);
@@ -82,7 +82,7 @@ fn icon() {
         group.extend((i as u16 + 1).to_le_bytes());
     }
     entry(&mut res, 14, 1, &group);
-    let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("darner-icon.res");
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("justcity-icon.res");
     std::fs::write(&out, res).expect("the .res is written into OUT_DIR");
     println!("cargo:rustc-link-arg-bins={}", out.display());
 }

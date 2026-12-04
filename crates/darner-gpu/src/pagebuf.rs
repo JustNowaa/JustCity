@@ -2818,6 +2818,7 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
                 )]);
                 list.list.SetGraphicsRootSignature(&root);
                 list.list.SetPipelineState(&pso);
+                crate::draw::vrs_own_pass(list);
                 list.list.OMSetRenderTargets(1, Some(&view), false, None);
                 list.list.ClearRenderTargetView(view, &[0.0; 4], None);
                 list.list.RSSetViewports(&[D3D12_VIEWPORT { Width: 4.0, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);

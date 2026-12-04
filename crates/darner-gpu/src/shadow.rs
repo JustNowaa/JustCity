@@ -1123,7 +1123,7 @@ pub(crate) fn copy_line(budget: u64) -> u64 {
     // 80 % for frame generation, an RTX 5070 at 1440p stood over it from the first minute
     // (what is not texture came to 6.7 GB of 10.7), so every copy made after that was turned
     // down: 760 MB of title buffers read from the PC's memory, the card's time 110 ms a frame
-    // where it was 4, 5 fps for 20 (logs darner-play-20261202-000504 and -20261201-235303).
+    // where it was 4, 5 fps for 20 (logs justcity-play-20261202-000504 and -20261201-235303).
     // A copy on the card is worth more than the same bytes of textures, which the park keeps
     // whole in the PC's memory: the textures give way instead (`pool::park_card_target`).
     if card_room_kept_on() { budget / 100 * 97 } else { card_copy_line(budget, 80, crate::resource::room_line(budget)) }
@@ -12782,9 +12782,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return grown(address, end, unsized_ask, &note);
     }
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    if !(any && take_longer() && !fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let key = if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end, reach())
+        } else if any && fine() && !unsized_ask {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).or(Some(named))
+        } else {
+            Some(named)
+        };
+        if let Some(key) = key
+            && let Some(shadow) = map.get(&key)
+        {
             note(shadow);
             return Some(shadow.clone());
         }

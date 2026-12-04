@@ -1,11 +1,32 @@
-<p align="center"><img src="docs/darner-logo.png" alt="Darner" width="260"></p>
+<p align="center"><img src="docs/justcity-logo.png" alt="JustCity" width="200"></p>
 
-> **Nowa** is a modified version of **Darner** (GPL-3.0-or-later): the same program with its
-> user-visible name changed to Nowa and its in-program menus translated to Turkish. All of
-> Darner's copyright and credit lines are kept (see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md)).
-> The `DARNER_*` switches, the settings file and the `%LOCALAPPDATA%\darner` data folder keep
-> their names, so existing shader and pipeline caches keep working. Bu, Darner'ın Türkçe
-> menülü, Nowa adlı değiştirilmiş bir sürümüdür.
+# JustCity
+
+**JustCity, Darner motoru üzerine geliştirilmiştir.** JustCity is built on the
+[Darner](https://git.gtahub.st/TrustNo1/Darner) engine and is a modified version of it, under the
+same licence (GPL-3.0-or-later). All of Darner's copyright and credit lines are kept: see
+[LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
+
+What JustCity changes:
+
+- The program is `JustCity.exe`, with its own icon, window titles and Turkish menus.
+- It starts with one tested set of picture settings (below), and the first start prepares the
+  shaders and pipelines in a window before the game opens.
+- Settings, saves, caches and logs are in `%LOCALAPPDATA%\JustCity` (or the folder written in
+  `ev-klasoru.txt` beside the program, or the one `DARNER_HOME` names). The settings file is
+  `justcity-settings.txt`, the play logs are `justcity-play-<date>-<time>-<number>.log`.
+- Inside the code the engine keeps its names: the `darner-*` crates and the `DARNER_*` switches.
+  Where the text below says `darner.exe`, read `JustCity.exe`.
+
+Starting picture settings (change them in the game with F1): Series S picture at 720 lines, DLSS
+quality to 1440p, medium textures, frame generation 2x where the card has one, sharpening 0.5,
+mouse and keyboard on, and the game's own detail settings at their cheapest (far distance 380 m,
+2 shadow cascades at 1024, no grass or particle shadows, lowest volumetrics, trees and
+tessellation). An empty line `NAME=` in `justcity-settings.txt` turns one of them off.
+
+This repository holds no game files. You need a game you own, dumped by you from your own console.
+
+The rest of this page is Darner's own.
 
 # Darner
 

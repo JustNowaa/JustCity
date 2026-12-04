@@ -1,5 +1,7 @@
 # Credits
 
+JustCity is built on the Darner engine (https://git.gtahub.st/TrustNo1/Darner, GPL-3.0-or-later) and keeps every credit below.
+
 This repository was restarted with a single first commit on 2026-12-01. The code is the work of
 everyone below, who wrote the commits of the history before that, and of the projects named in
 the README's Credits section. Thank you.

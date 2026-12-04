@@ -55,7 +55,7 @@ const SWEEP_EVERY: u64 = 30;
 /// Faster readback cadence when texture slots are held back for VRAM room so
 /// newly visible missing textures wake and upload within a few frames instead
 /// of staying black for up to [`SWEEP_EVERY`] frames.
-const HELD_SWEEP_EVERY: u64 = 4;
+const HELD_SWEEP_EVERY: u64 = 2;
 
 const fn sweep_cadence(any_held: bool) -> u64 {
     if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
@@ -233,12 +233,15 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
     // the quick cadence, so that one read again is back within frames.)
     // (Mode 3: adaptive, `crate::resource::tex_residency_marks_cadence`; the
     // quick cadence for slots held for room still rules.)
+    let waiting = crate::descriptor::host::any_held_textures() || EVICTED_ANY.load(Relaxed);
     let cadence = if let Some(every) = crate::resource::tex_residency_marks_cadence(frame) {
-        if crate::descriptor::host::any_held_textures() { every.min(HELD_SWEEP_EVERY) } else { every }
+        if waiting { every.min(HELD_SWEEP_EVERY) } else { every }
+    } else if waiting {
+        HELD_SWEEP_EVERY
     } else if crate::resource::tex_residency_two() && crate::resource::tex_residency_watching() {
         RESIDENCY_SWEEP_EVERY
     } else {
-        sweep_cadence(crate::descriptor::host::any_held_textures() || crate::resource::tex_residency_watching())
+        sweep_cadence(crate::resource::tex_residency_watching())
     };
     let last = m.last_copy_frame.load(Relaxed);
     if frame < last.saturating_add(cadence) {

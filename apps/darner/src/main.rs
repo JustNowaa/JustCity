@@ -334,9 +334,9 @@ fn check_d3d12_beside() {
 // %LOCALAPPDATA%\darner, the settings file and the shader cache are keyed on that name); the
 // about line carries the Nowa branding. Nowa is a modified version of Darner.
 #[command(
-    name = "darner",
+    name = "JustCity",
     version,
-    about = "Nowa (a modified version of Darner): run an Xbox Series title natively on Windows"
+    about = "JustCity (built on the Darner engine, GPL-3.0-or-later): run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -503,7 +503,7 @@ enum Command {
     GetMfg,
     /// Show the pads the game would read and, live, what each generic HID
     /// pad (a no-name USB pad and the like) sends: its button numbers, for
-    /// `DARNER_PAD_BUTTONS` in `darner-settings.txt`, its sticks and hat,
+    /// `DARNER_PAD_BUTTONS` in `justcity-settings.txt`, its sticks and hat,
     /// and the console pad's buttons they make.
     #[cfg(windows)]
     Pads {
@@ -607,6 +607,22 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // JustCity: its own home (settings, saves, caches, logs), so that it never shares a shader
+    // cache with a darner.exe of another translator (a start deletes the shaders of any other):
+    // the folder `DARNER_HOME` names, else the one written in `ev-klasoru.txt` beside this
+    // program (its first line), else `%LOCALAPPDATA%\JustCity`.
+    if std::env::var_os("DARNER_HOME").is_none_or(|v| v.is_empty()) {
+        let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("ev-klasoru.txt")));
+        let named = beside.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|text| {
+            let line = text.lines().map(|l| l.trim_start_matches('\u{feff}').trim().trim_matches('"').trim()).find(|l| !l.is_empty())?;
+            Some(std::path::PathBuf::from(line))
+        });
+        let home = named.or_else(|| Some(std::path::Path::new(&std::env::var_os("LOCALAPPDATA")?).join("JustCity")));
+        if let Some(home) = home {
+            // SAFETY: the first thing this process does: no other thread runs yet.
+            unsafe { std::env::set_var("DARNER_HOME", home) };
+        }
+    }
     // Settings, saves and caches kept under the project's earlier name are found under this one.
     // Not for a look at the help or the version (codeberg #171): those moved the old folder.
     let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
@@ -813,7 +829,7 @@ fn main() -> Result<()> {
             darner_hle::runtime::set_title_args(title_args);
             // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
             // DARNER_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
-            // MFG Unlocker when the F1 menu (or darner-settings.txt) turned it on: `darner play`
+            // MFG Unlocker when the F1 menu (or justcity-settings.txt) turned it on: `darner play`
             // names the DLL itself in `DARNER_MFG_UNLOCKER_DLL`, while this path — what
             // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
             // `DARNER_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the

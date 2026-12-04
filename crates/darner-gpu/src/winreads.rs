@@ -110,6 +110,11 @@ pub(crate) struct Reads {
     /// Since the last report: bytes read exact, bytes read in all (each a frame's union), bytes
     /// asked (every range counted) exact, frames it was read in, bytes asked wide.
     sums: [AtomicU64; 5],
+    /// Since `crate::hotpages` last looked ([`Reads::asks_a_read`]): bytes asked, every range
+    /// counted (a window ten draws name whole is asked ten times its length).
+    asked: AtomicU64,
+    /// `crate::hotpages`' mean of [`Reads::asks_a_read`] (an `f32`'s bits; 0: none yet).
+    asks: AtomicU32,
     /// Whether it is on [`KNOWN`].
     known: AtomicBool,
 }
@@ -127,6 +132,8 @@ impl Reads {
             pages: (0..pages).map(|_| AtomicU64::new(0)).collect(),
             since: (0..pages).map(|_| AtomicU32::new(0)).collect(),
             sums: [const { AtomicU64::new(0) }; 5],
+            asked: AtomicU64::new(0),
+            asks: AtomicU32::new(0),
             known: AtomicBool::new(false),
         }
     }
@@ -183,6 +190,29 @@ impl Reads {
     pub(crate) fn take_since(&self, page: u32) -> u32 {
         self.since.get(page as usize).map_or(0, |s| s.swap(0, Ordering::Relaxed))
     }
+
+    /// `crate::hotpages`: how many times each byte read of the window was asked for since the
+    /// last call: the bytes asked since then, every range counted (taken), over `read`, the
+    /// bytes read of its pages since then (a frame's union, summed over the frames: what
+    /// [`Reads::take_since`] gave for them); half the last call's figure and half this one's.
+    /// At least 1; the last figure when nothing was read since.
+    ///
+    /// What it is for: a window a root view names "from here to its end" is read whole by the
+    /// count of a frame's union whether one draw names it or thirty, and thirty draws read
+    /// thirty meshes of it over the bus where one reads one. Wide ranges are upper bounds, so
+    /// this is how often the window is named, not what is read; it is the only count there is
+    /// that tells such windows apart.
+    pub(crate) fn asks_a_read(&self, read: u64) -> f64 {
+        let asked = self.asked.swap(0, Ordering::Relaxed);
+        let was = f64::from(f32::from_bits(self.asks.load(Ordering::Relaxed)));
+        if read == 0 {
+            return was.max(1.0);
+        }
+        let now = (asked as f64 / read as f64).max(1.0);
+        let mean = if was == 0.0 { now } else { 0.5 * was + 0.5 * now };
+        self.asks.store((mean as f32).to_bits(), Ordering::Relaxed);
+        mean
+    }
 }
 
 /// The windows read this frame.
@@ -210,6 +240,7 @@ pub(crate) fn read(shadow: &Arc<Shadow>, address: u64, len: u64, kind: Kind) {
     }
     // (Of the window only: a count all recording threads share would cost more than the rest.)
     reads.sums[if kind == Kind::Exact { 2 } else { 4 }].fetch_add(to - from, Ordering::Relaxed);
+    reads.asked.fetch_add(to - from, Ordering::Relaxed);
     let frame = crate::frame::current();
     // The same range again in the frame (each draw of a run of draws names the same views).
     let key = from.wrapping_mul(0x9e37_79b9_7f4a_7c15)
