@@ -122,6 +122,24 @@ const SETTINGS: &[(&str, &str)] = &[
     // out with it and the present queue; if that shows, `--set DARNER_SUBMIT_SPLIT=0`.
     ("DARNER_SUBMIT_SPLIT", "2"),
     ("DARNER_ASK_LINE", "1"),
+    // The title's "highest" job threads held at normal; time critical (audio) kept. They spin
+    // while they wait, and at "highest" their `Sleep(0)` never gives a processor to the list
+    // translators at normal. Upstream main has it on since 2026-12-03 (RTX 5070 + Ryzen 5
+    // 7500X3D: 44.7 -> 40.8 ms). Nowa, 2026-12-04 (RTX 4050 Laptop 6 GB, i5-13500H, the dorm,
+    // 540p scene, frame generation off): 29.4-29.7 fps against 28.1-28.7; with -1 29.1, with 1
+    // 28.7. `--set DARNER_TITLE_PRIORITY_MAX=2` leaves them as the title asks.
+    ("DARNER_TITLE_PRIORITY_MAX", "0"),
+    // With that, the list translators on the slow cores of a hybrid processor (`cores.rs`
+    // `list_slow`; nothing where all cores are alike), the four fast ones left to the threads
+    // the frame goes through one at a time: 29.9 fps against 29.4-29.7, the frame's longest
+    // tenth 33.8 ms against 34.4. Alone, without the cap above, it gave nothing (28.4).
+    ("DARNER_LIST_SLOW", "1"),
+    // The card's time by kind of list is not measured: two timestamps and a resolve for each
+    // of some 240 lists a frame. Twice 0.4 fps with it off in the same runs (30.1 against
+    // 29.4-29.7, and 30.3 against 29.9 with the two above; then 29.9, 29.9, 30.4 and an A/B run
+    // at 30.8-31.1). The frame-rate line's "card" figure is empty then;
+    // `--set DARNER_CARD_METER=1` brings it back for a measuring run.
+    ("DARNER_CARD_METER", "0"),
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),

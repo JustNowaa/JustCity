@@ -551,7 +551,8 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
 }
 
 /// Nowa: whether the threads that translate lists are kept on the slow cores of a hybrid
-/// processor (`DARNER_LIST_SLOW=1`; off by default: the scheduler's choice).
+/// processor (`DARNER_LIST_SLOW=1`; off here, the scheduler's choice then; the play settings
+/// turn it on).
 ///
 /// Why: with four fast cores (i5-13500H: 4 fast with two logical processors each, 8 slow) the
 /// frame's chain is the title's own threads (timeline of 2026-12-04: 26 to 30 ms of a frame
@@ -560,8 +561,10 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
 /// hundred times a frame take the fast cores' second logical processors from them.
 ///
 /// Measured there (prison dorm, 540p scene, split sending): the submitting thread 21.2 ms a
-/// frame against 22.9 to 26.3, the frame the same (28.4 fps against 28.1 to 28.7), so it
-/// stays a switch. Keeping the title's "highest" threads on the fast cores as well was worse
+/// frame against 22.9 to 26.3, the frame the same alone (28.4 fps against 28.1 to 28.7). With
+/// the title's "highest" threads held at normal (`DARNER_TITLE_PRIORITY_MAX=0`) it is 29.9 fps
+/// against 29.4 to 29.7, the longest tenth of the frames 33.8 ms against 34.4: the play settings
+/// turn both on. Keeping the title's "highest" threads on the fast cores as well was worse
 /// (26.4 fps): its job threads want more cores than the four fast ones.
 fn list_slow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
