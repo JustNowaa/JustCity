@@ -80,6 +80,15 @@ fn shed() -> u64 {
     *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_SHED_MB", 64) << 20) / TILE
 }
 
+/// `DARNER_HOT_PAGES_FIRST=1` (Nowa; off): hot pages keep their room while the texture queue
+/// has none, held only by the card's budget less the headroom. For a small card, where that
+/// queue never has room (a 6 GB card stands past its line from the first minute, so no page
+/// ever went to the card): the textures that find no room are parked (`DARNER_TEX_PARK=1`).
+fn first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_HOT_PAGES_FIRST"))
+}
+
 /// A hot page stays while its score is this share of [`min_read`].
 const KEEP: f64 = 0.5;
 /// A page waiting takes a hot page's place when its score is this many times that page's.
@@ -186,7 +195,7 @@ pub(crate) fn sweep(frame: u64) {
     }
     let frames = every() as f64;
     let memory = crate::host::host().and_then(|h| h.video_memory());
-    let wait = textures_wait(memory);
+    let wait = textures_wait(memory) && !first();
     let hot_now = HOT[0].load(Ordering::Relaxed);
     let spare = u64::from(crate::pagebuf::card_tiles_spare());
     let room = room_tiles(hot_now, spare, memory, wait, cap(), headroom(), shed());
