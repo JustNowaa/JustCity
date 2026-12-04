@@ -309,7 +309,7 @@ mod window {
     const GUESS: [i32; 4] = [SIDE, 166, RIGHT, 356];
     const READY: [i32; 4] = [SIDE, 368, RIGHT, 530];
     /// The question, over the middle of the window.
-    const ASK: [i32; 4] = [170, 186, 690, 440];
+    const ASK: [i32; 4] = [150, 166, 710, 474];
 
     const PINK: u32 = GREEN;
     const ORANGE: u32 = GREEN_HOT;
@@ -327,10 +327,9 @@ mod window {
         (4, [SIDE + 16, READY[3] - 50, RIGHT - 16 - 112 - 10, READY[3] - 16], "Hazırla (önerilen)"),
     ];
     /// The question's: prepare, play anyway, back.
-    const ANSWERS: [(u8, [i32; 4], &str); 3] = [
-        (5, [ASK[0] + 28, ASK[3] - 62, ASK[0] + 198, ASK[3] - 24], "Hazırla"),
-        (6, [ASK[0] + 210, ASK[3] - 62, ASK[0] + 364, ASK[3] - 24], "Yine de oyna"),
-        (7, [ASK[0] + 376, ASK[3] - 62, ASK[2] - 28, ASK[3] - 24], "Vazgeç"),
+    const ANSWERS: [(u8, [i32; 4], &str); 2] = [
+        (5, [ASK[0] + 28, ASK[3] - 66, ASK[0] + 300, ASK[3] - 24], "Hazırla ve oyna"),
+        (7, [ASK[2] - 28 - 130, ASK[3] - 66, ASK[2] - 28, ASK[3] - 24], "Vazgeç"),
     ];
 
     /// The value box of a row.
@@ -504,18 +503,21 @@ mod window {
     /// # Safety
     /// `dc` is a device context to draw into.
     unsafe fn ask(dc: HDC, state: &State, hover: u8) {
+        // Not prepared, the game does not start from here: what to do is said, and one button does it.
         let why = if state.prepared == Prepared::No {
-            "Hazırlık yapılmadan oynarsan oyun sık sık takılır, çünkü grafikler oyun sırasında derlenir. \
-             Hazırlık bir kere yapılır; bitince oyun kendiliğinden açılır."
+            "Hazırlamadan girersen görüntü gelmez ya da oyun sürekli takılır. Bu yüzden oyun önce hazırlanır:"
         } else {
-            "İlk hazırlık, oyun bu bilgisayarda hiç açılmadan yapılmıştı. Artık tam hazırlık yapılabilir; \
-             yapmazsan ilk kez gittiğin yerlerde oyun takılır."
+            "Oyun bu bilgisayarda bir kere açıldı; artık tam hazırlık yapılabilir. Yapılmazsa oyun takılır:"
         };
+        let steps = "1.  Aşağıdaki \"Hazırla ve oyna\" butonuna bas.\n\
+                     2.  Açılan pencerede çubuk dolana kadar bekle. Bir kere yapılır, uzun sürebilir; bilgisayarı kapatma.\n\
+                     3.  Bitince oyun kendiliğinden açılır. Sonraki açılışlarda OYNA doğrudan başlatır.";
         unsafe {
             round(dc, [ASK[0] - 3, ASK[1] - 3, ASK[2] + 3, ASK[3] + 3], 20, BACK, BACK);
             round(dc, ASK, 18, PANEL, PINK);
-            text(dc, "Oyun henüz hazırlanmadı", [ASK[0] + 28, ASK[1] + 24, ASK[2] - 28, ASK[1] + 58], 24, 800, WHITE, DT_LEFT);
-            para(dc, why, [ASK[0] + 28, ASK[1] + 72, ASK[2] - 28, ASK[3] - 80], 15, SOFT);
+            text(dc, "Önce oyunu hazırlaman gerekiyor", [ASK[0] + 28, ASK[1] + 24, ASK[2] - 28, ASK[1] + 58], 24, 800, WHITE, DT_LEFT);
+            para(dc, why, [ASK[0] + 28, ASK[1] + 70, ASK[2] - 28, ASK[1] + 116], 15, SOFT);
+            para(dc, steps, [ASK[0] + 28, ASK[1] + 122, ASK[2] - 28, ASK[3] - 76], 15, WHITE);
             for (id, at, label) in ANSWERS {
                 button(dc, at, label, id == 5, hover == id, 15);
             }
@@ -628,7 +630,6 @@ mod window {
                         1 => play(),
                         button @ 2..=4 => choose(button),
                         5 => choose(4),
-                        6 => choose(1),
                         7 => back(),
                         arrow => {
                             let arrow = usize::from(arrow - 10);
