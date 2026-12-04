@@ -15,7 +15,7 @@ aynı lisansla (GPL-3.0-or-later) dağıtılır. Darner'ın bütün telif ve eme
 > (`game_scarlett_master.exe` dosyasının olduğu klasör). Oyun dosyası, anahtar ya da bunlara giden
 > bağlantı istemeyin ve paylaşmayın.
 
-Destek olmak istersen: <https://buymeacoffee.com/justnowaaac>
+Discord: <https://discord.gg/qUA6ZFEKzE> · Destek olmak istersen: <https://buymeacoffee.com/justnowaaac>
 
 ## Ne yapar
 

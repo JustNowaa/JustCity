@@ -14,7 +14,7 @@ are kept: [LICENSE](LICENSE), [CREDITS.md](CREDITS.md).
 > to run it you need the Xbox Series folder of **your own legal copy** of the game (the folder with
 > `game_scarlett_master.exe`). Do not ask for or share game files, keys, or links to them.
 
-Support the project: <https://buymeacoffee.com/justnowaaac>
+Discord: <https://discord.gg/qUA6ZFEKzE> · Support the project: <https://buymeacoffee.com/justnowaaac>
 
 ## What it does
 
