@@ -1053,8 +1053,8 @@ pub(crate) fn park_target_with(budget: u64, limit_mb: Option<u64>, given_mb: Opt
 /// The card's use (DXGI's figure) over which no texture block is made on it
 /// with [`park_on`] ([`park_target_of`]; `DARNER_TEX_PARK_CARD_MB` sets it).
 pub(crate) fn park_card_target() -> u64 {
-    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64)> = std::sync::OnceLock::new();
-    let &(limit, given, percent) = SET.get_or_init(|| {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, Option<u64>, u64)> = std::sync::OnceLock::new();
+    let &(limit, given, own, percent) = SET.get_or_init(|| {
         let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
         // `DARNER_TEX_PARK_PERCENT`: the park's own share, under the queue's
         // (`DARNER_TEXTURE_ROOM_PERCENT`). Textures are placed while the world loads, before
@@ -1063,16 +1063,27 @@ pub(crate) fn park_card_target() -> u64 {
         // with frame generation on from the start the launcher sets it lower, so that the
         // card is not past its budget once they have (frame generation then answered "out
         // of VRAM" and showed no frame).
-        let percent = mb("DARNER_TEX_PARK_PERCENT").or_else(|| mb("DARNER_TEXTURE_ROOM_PERCENT")).unwrap_or(90);
+        let own = mb("DARNER_TEX_PARK_PERCENT");
+        let percent = own.or_else(|| mb("DARNER_TEXTURE_ROOM_PERCENT")).unwrap_or(90);
         PARK_LESS.store(mb("DARNER_TEX_PARK_LESS_MB").unwrap_or(0) << 20, Ordering::Relaxed);
-        (mb("DARNER_VRAM_BUDGET_MB"), mb("DARNER_TEX_PARK_CARD_MB"), percent)
+        (mb("DARNER_VRAM_BUDGET_MB"), mb("DARNER_TEX_PARK_CARD_MB"), own, percent)
     });
+    // Nowa, a small card (`crate::host::small_card`): the park stops at about half the budget
+    // unless its own share or megabytes are given. What it leaves goes to the hot pages of the
+    // windows of title memory (`crate::hotpages`), which shaders read every frame: with texture
+    // blocks at nine tenths the card stood past its line, no page ever went to it, and every
+    // window was read over the bus. RTX 4050 Laptop 6 GB, the dorm, 2026-12-04, the card's time
+    // in the title's lists: 38.4 ms at nine tenths, 31.1 at 3100 MB, 29.6 at 2500 MB.
+    let percent = if own.is_none() && given.is_none() && crate::host::small_card() { percent.min(SMALL_CARD_PARK_PERCENT) } else { percent };
     // `DARNER_TEX_PARK_LESS_MB`: what comes onto the card after the textures placed while
     // the world loads, taken off as megabytes. It is the same on every card (render targets,
     // copies of title buffers and frame generation came to 2.3 GB at 1440p), so a share of
     // the budget left a 12 GB card too little and a 16 GB card more than it needed.
     park_target_less_kept(park_target_with(CARD_BUDGET.load(Ordering::Relaxed), limit, given, percent), PARK_LESS.load(Ordering::Relaxed))
 }
+
+/// The park's share of the budget on a small card ([`park_card_target`]): 2500 of about 4850 MB.
+const SMALL_CARD_PARK_PERCENT: u64 = 52;
 
 /// `DARNER_TEX_PARK_LESS_MB`, in bytes ([`park_card_target`]).
 static PARK_LESS: AtomicU64 = AtomicU64::new(0);

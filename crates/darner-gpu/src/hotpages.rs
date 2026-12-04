@@ -42,16 +42,18 @@ fn every() -> u64 {
     *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_FRAMES", 30).max(1))
 }
 
-/// The most bytes of hot pages (`DARNER_HOT_PAGES_MB`; 1024).
+/// The most bytes of hot pages (`DARNER_HOT_PAGES_MB`; 1024, on a small card 1536: there the
+/// pages read most cover 95 % of a frame's reads with about 1100 MB).
 fn cap() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_MB", 1024) << 20)
+    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_MB", if crate::host::small_card() { 1536 } else { 1024 }) << 20)
 }
 
-/// What the card's use stays under the budget by (`DARNER_HOT_PAGES_HEADROOM_MB`; 500).
+/// What the card's use stays under the budget by (`DARNER_HOT_PAGES_HEADROOM_MB`; 500, on a
+/// small card 50: its budget is planned under the system's already, `DARNER_SMALL_CARD_HEADROOM_MB`).
 fn headroom() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_HEADROOM_MB", 500) << 20)
+    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_HEADROOM_MB", if crate::host::small_card() { 50 } else { 500 }) << 20)
 }
 
 /// Bytes a frame a page must be read to go to the card (`DARNER_HOT_PAGES_MIN_KB`; 16).
@@ -68,10 +70,11 @@ fn write_cost() -> f64 {
     *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_WRITE_PERCENT", 25)) as f64 / 100.0
 }
 
-/// The most pages moved to the card a look (`DARNER_HOT_PAGES_MOVES`; 512, 32 MiB).
+/// The most pages moved to the card a look (`DARNER_HOT_PAGES_MOVES`; 512, 32 MiB; on a small
+/// card 2048, where the pages are most of what the card's time goes by).
 fn most_moves() -> usize {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_MOVES", 512)) as usize
+    *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_MOVES", if crate::host::small_card() { 2048 } else { 512 })) as usize
 }
 
 /// Pages let go a look while the texture queue has no room (`DARNER_HOT_PAGES_SHED_MB`; 64).
@@ -80,13 +83,24 @@ fn shed() -> u64 {
     *N.get_or_init(|| env_u64("DARNER_HOT_PAGES_SHED_MB", 64) << 20) / TILE
 }
 
-/// `DARNER_HOT_PAGES_FIRST=1` (Nowa; off): hot pages keep their room while the texture queue
-/// has none, held only by the card's budget less the headroom. For a small card, where that
-/// queue never has room (a 6 GB card stands past its line from the first minute, so no page
-/// ever went to the card): the textures that find no room are parked (`DARNER_TEX_PARK=1`).
+/// `DARNER_HOT_PAGES_FIRST` (Nowa; `1`: on, `0`: off, not given: on a small card,
+/// `crate::host::small_card`): hot pages keep their room while the texture queue has none, held
+/// only by the card's budget less the headroom. For a small card, where that queue never has
+/// room (a 6 GB card stands past its line from the first minute, so no page ever went to the
+/// card): the textures that find no room are parked (`DARNER_TEX_PARK=1`).
 fn first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_HOT_PAGES_FIRST"))
+    *ON.get_or_init(|| {
+        let on = match std::env::var("DARNER_HOT_PAGES_FIRST").ok().as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => crate::host::small_card(),
+        };
+        if on {
+            tracing::info!("hot pages keep their room ahead of the texture queue (DARNER_HOT_PAGES_FIRST=0: not)");
+        }
+        on
+    })
 }
 
 /// A hot page stays while its score is this share of [`min_read`].

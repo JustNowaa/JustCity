@@ -246,6 +246,9 @@ fn locked(lock: &str, root: &str) -> String {
 }
 
 fn main() {
+    // `--cfg darner_pgo_gen`: given for the instrumented build of profile-guided optimisation only
+    // (`exit_after_world` in src/host.rs says what it does).
+    println!("cargo:rustc-check-cfg=cfg(darner_pgo_gen)");
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");

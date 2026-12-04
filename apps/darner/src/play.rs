@@ -99,7 +99,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // flights, RTX 5070, 2026-12-02, four runs: 15.8-16.3 fps against 15.7-16.0, commit 2.7-2.9 GB
     // and shared-with-card 1.9-2.3 GB lower, flicker counts no higher, recordings clean. #94
     // (96 GB PC) had 12.2 GB of these buffers in shared memory.
-    ("DARNER_PAGE_BUFFERS", "3"),
+    // Nowa: mode 4, which is mode 3 with the pages read most on tiles on the card
+    // (`crate::hotpages`). On a 6 GB card they are what the card's time goes by: 38.4 -> 29.6 ms
+    // in the title's lists with 740 MB of them on the card (2026-12-04).
+    ("DARNER_PAGE_BUFFERS", "4"),
     // Write-watch askings of one submission joined over the gap their measured cost gives, not a
     // fixed 512 KiB (only how ranges are grouped, not what is asked). City flights, RTX 5070,
     // 2026-12-02, three each: 15.89/16.45/15.80 fps against 15.56/16.04/15.77, the submitting

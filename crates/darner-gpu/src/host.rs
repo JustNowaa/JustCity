@@ -1690,6 +1690,33 @@ fn vram_budget_cap() -> Option<u64> {
 /// Cards whose system budget is under this get [`small_card_headroom`] taken off it.
 const SMALL_CARD_BUDGET: u64 = 7680 << 20;
 
+/// The system's budget of the card's memory as read last (0: not read yet), for [`small_card`].
+static SYSTEM_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Nowa: whether the card is a small one, where memory is planned another way: its system
+/// budget is under [`SMALL_CARD_BUDGET`] (a 6 GB card has about 5.1 GB) and the player gave no
+/// limit of their own (`DARNER_SMALL_CARD=0`: never, `=1`: always). `false` until the budget
+/// was read once.
+///
+/// What goes by it, each with a switch of its own that decides when given: the hot pages of
+/// the windows of title memory keep their room ahead of the texture queue, may come closer to
+/// the budget and may be more (`crate::hotpages`); and the texture park stops making blocks on
+/// the card at about half the budget (`crate::pool::park_card_target`), which is where the
+/// room for those pages comes from.
+pub(crate) fn small_card() -> bool {
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("DARNER_SMALL_CARD").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    });
+    if let Some(forced) = forced {
+        return forced;
+    }
+    let system = SYSTEM_BUDGET.load(Ordering::Relaxed);
+    system != 0 && system < SMALL_CARD_BUDGET && vram_budget_cap().is_none()
+}
+
 /// What a small card's budget is planned under, in bytes, when no `DARNER_VRAM_BUDGET_MB` is
 /// given (`DARNER_SMALL_CARD_HEADROOM_MB`, 512 by default, 0 turns it off, at most 2048).
 ///
@@ -1706,10 +1733,13 @@ const SMALL_CARD_BUDGET: u64 = 7680 << 20;
 fn small_card_headroom() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
     *MB.get_or_init(|| {
+        // Nowa: 256, not 512. With the hot pages' own 50 MB (`crate::hotpages`) the card's use
+        // stood 300-340 MB under the system's budget in every run of 2026-12-04 (4,770-4,835 MB
+        // of 5,090-5,137), the "unaccounted" part counted in it.
         std::env::var("DARNER_SMALL_CARD_HEADROOM_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(256)
             .min(2048)
     }) << 20
 }
@@ -18099,6 +18129,21 @@ fn exit_after_world() {
     let Some(since) = crate::world_since() else { return };
     if since.elapsed().as_secs() >= after_s {
         tracing::info!(after_s, "ending the process {after_s} s after the world was first drawn (DARNER_EXIT_AFTER_WORLD_S)");
+        // The instrumented build of profile-guided optimisation (`-Cprofile-generate --cfg
+        // darner_pgo_gen`) writes its profile here: the profile runtime writes it from an atexit
+        // handler, and `std::process::exit` is ExitProcess on Windows, which runs none. A cfg and
+        // not a cargo feature, as a feature changes the crates' symbol names and the profile is
+        // matched by them. (As upstream's 88884ee.)
+        #[cfg(darner_pgo_gen)]
+        {
+            unsafe extern "C" {
+                fn __llvm_profile_write_file() -> i32;
+            }
+            // SAFETY: the profile runtime's own writer, which takes no arguments and may be
+            // called at any time.
+            let failed = unsafe { __llvm_profile_write_file() };
+            tracing::info!(failed, "instrumented build: the profile was written (0) or not (anything else)");
+        }
         // (The log writer drains and flushes in this time.)
         std::thread::sleep(std::time::Duration::from_millis(400));
         std::process::exit(0);
@@ -20189,6 +20234,7 @@ impl Host {
         // and make the swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        SYSTEM_BUDGET.store(own.Budget, Ordering::Relaxed);
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::info!(
