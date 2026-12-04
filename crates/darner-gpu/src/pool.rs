@@ -1119,7 +1119,9 @@ pub(crate) fn park_card_target() -> u64 {
     // the budget left a 12 GB card too little and a 16 GB card more than it needed.
     let budget = CARD_BUDGET.load(Ordering::Relaxed);
     let full = park_target_less_kept(park_target_with(budget, limit, given, percent), PARK_LESS.load(Ordering::Relaxed));
-    if small { small_card_park_target(budget, full) } else { full }
+    // While hot pages give their room to textures (`crate::hotpages::yielded`: the PC's memory
+    // takes no parked block), the room is the textures': the line of a card that is not small.
+    if small && crate::hotpages::yielded() == 0 { small_card_park_target(budget, full) } else { full }
 }
 
 /// The park's share of the budget on a small card ([`park_card_target`]): 2500 of about 4850 MB.

@@ -307,6 +307,28 @@ static LOOK: Mutex<[u64; 8]> = Mutex::new([0; 8]);
 /// card as the look found them, and of all.
 static ASKED: Mutex<[f64; 2]> = Mutex::new([0.0; 2]);
 
+/// JustCity: the bytes of the card hot pages give up to textures now ([`yield_after`]).
+static YIELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The bytes of the card hot pages give up to textures now: more than none while textures
+/// find no room on the card and none in the PC's memory either.
+pub(crate) fn yielded() -> u64 {
+    YIELD.load(Ordering::Relaxed)
+}
+
+/// JustCity: what hot pages give up after a look, having given up `was`: a heap more while
+/// textures are `starved`, up to `most`; a quarter of a heap less when they are not.
+///
+/// Hot pages keep their room ahead of the texture queue on a small card ([`first`]) because the
+/// textures that find no room are parked in the PC's memory. On a PC whose memory has no room
+/// for a parked block either (commit near its limit: a small page file), those textures were
+/// made nowhere: an RTX 4060 8 GB stood at 1.1 GB of textures with 1.6 GB of hot page heaps and
+/// 985 parked blocks refused in ten seconds, its textures gray or small for minutes
+/// (2026-12-04). There the pages go back: the line they stay under comes down by this.
+fn yield_after(starved: bool, was: u64, most: u64) -> u64 {
+    if starved { (was + HEAP_BYTES).min(most) } else { was.saturating_sub(HEAP_BYTES / 4) }
+}
+
 /// Once a frame (the host's present): every [`every`] frames, the look.
 pub(crate) fn sweep(frame: u64) {
     if !on() || frame == 0 || !frame.is_multiple_of(every()) {
@@ -315,6 +337,15 @@ pub(crate) fn sweep(frame: u64) {
     let frames = every() as f64;
     let memory = crate::host::host().and_then(|h| h.video_memory());
     let wait = textures_wait(memory) && !first();
+    let starved = first() && crate::pool::park_on() && !crate::pool::park_shared_room() && textures_wait(memory);
+    let given = yield_after(starved, YIELD.load(Ordering::Relaxed), cap() + 2 * HEAP_BYTES);
+    if (given == 0) != (YIELD.swap(given, Ordering::Relaxed) == 0) {
+        if given == 0 {
+            tracing::info!("hot pages: the PC's memory has room for parked textures again, the pages take their room back");
+        } else {
+            tracing::warn!("hot pages give their room to textures: textures find no room on the card and the PC's memory has none for parked ones (a larger page file helps)");
+        }
+    }
     let hot_now = HOT[0].load(Ordering::Relaxed);
     // Every page of the windows written straight in that has memory: its score.
     let windows: Vec<(Arc<crate::shadow::Shadow>, Arc<crate::pagebuf::Paged>)> = crate::shadow::direct_windows();
@@ -397,9 +428,10 @@ pub(crate) fn sweep(frame: u64) {
     let room = match memory {
         Some([budget, used, ..]) if !wait => {
             let budget = steady(budget);
-            line = budget.saturating_sub(headroom());
-            let (over, _) = heaps_off(budget, used, headroom());
-            let (_, under) = heaps_off(budget, used + SLACK, headroom());
+            let headroom = headroom() + given;
+            line = budget.saturating_sub(headroom);
+            let (over, _) = heaps_off(budget, used, headroom);
+            let (_, under) = heaps_off(budget, used + SLACK, headroom);
             let heaps = crate::pagebuf::card_heaps_now();
             let mut closed: Vec<usize> = heaps.iter().filter(|h| h.2).map(|h| h.0).collect();
             if over == 0 {
@@ -615,6 +647,15 @@ mod tests {
         let (ins, outs) = select(&pages, 0, 8.0, KEEP, SWAP, 100);
         assert!(ins.is_empty());
         assert_eq!(outs.len(), 3);
+    }
+
+    #[test]
+    fn starved_textures_take_the_pages_room_heap_by_heap() {
+        let most = 3 * HEAP_BYTES;
+        assert_eq!(yield_after(true, 0, most), HEAP_BYTES);
+        assert_eq!(yield_after(true, 3 * HEAP_BYTES, most), most);
+        assert_eq!(yield_after(false, HEAP_BYTES, most), HEAP_BYTES - HEAP_BYTES / 4);
+        assert_eq!(yield_after(false, 0, most), 0);
     }
 
     #[test]
