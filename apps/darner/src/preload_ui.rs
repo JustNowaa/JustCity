@@ -138,14 +138,14 @@ fn lines(p: &Progress, now: Instant) -> (String, String) {
 
 /// Runs the preload of `folder` with `program` and shows its window until it ends or the
 /// player chooses. Without a window (none could be made) it runs to its end as before.
-pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
+pub(crate) fn run(program: &Path, folder: &Path, all: bool) -> Outcome {
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Progress { step: 0, done: 0, total: 0, since: None };
     ENDED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
     let child = Command::new(program)
         .arg("preload")
         .arg(folder)
-        .arg("--all")
+        .arg(if all { "--all" } else { "--used" })
         // Its own lines in this window; the start's log is the title's.
         .env_remove("DARNER_LOG_FILE")
         .stdout(Stdio::piped())
@@ -184,7 +184,7 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     }
 }
 
-mod window {
+pub(crate) mod window {
     use super::{CHOICE, ENDED, HOVER, Ordering, lines, progress};
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -205,44 +205,44 @@ mod window {
 
     /// The client area at 96 dots an inch.
     const SIZE: (i32, i32) = (600, 262);
-    const MARGIN: i32 = 26;
+    pub(crate) const MARGIN: i32 = 26;
     /// Play now and Quit, at 96 dots an inch: left, top, right, bottom.
     const PLAY: [i32; 4] = [SIZE.0 - MARGIN - 160, 204, SIZE.0 - MARGIN, 240];
     const QUIT: [i32; 4] = [SIZE.0 - MARGIN - 160 - 12 - 96, 204, SIZE.0 - MARGIN - 160 - 12, 240];
-    const DT_LEFT: u32 = 0x0;
-    const DT_CENTER: u32 = 0x1;
-    const DT_VCENTER: u32 = 0x4;
-    const DT_SINGLELINE: u32 = 0x20;
-    const DT_NOPREFIX: u32 = 0x800;
-    const VK_RETURN: usize = 0x0D;
+    pub(crate) const DT_LEFT: u32 = 0x0;
+    pub(crate) const DT_CENTER: u32 = 0x1;
+    pub(crate) const DT_VCENTER: u32 = 0x4;
+    pub(crate) const DT_SINGLELINE: u32 = 0x20;
+    pub(crate) const DT_NOPREFIX: u32 = 0x800;
+    pub(crate) const VK_RETURN: usize = 0x0D;
 
-    const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    pub(crate) const fn rgb(r: u32, g: u32, b: u32) -> u32 {
         r | g << 8 | b << 16
     }
-    const BACK: u32 = rgb(20, 10, 38);
-    const TRACK: u32 = rgb(48, 28, 74);
-    const GREEN: u32 = rgb(255, 72, 160);
-    const GREEN_HOT: u32 = rgb(255, 150, 70);
-    const WHITE: u32 = rgb(250, 244, 250);
-    const SOFT: u32 = rgb(200, 170, 205);
-    const DIM: u32 = rgb(150, 125, 160);
-    const EDGE: u32 = rgb(110, 70, 130);
-    const INK: u32 = rgb(30, 8, 40);
+    pub(crate) const BACK: u32 = rgb(20, 10, 38);
+    pub(crate) const TRACK: u32 = rgb(48, 28, 74);
+    pub(crate) const GREEN: u32 = rgb(255, 72, 160);
+    pub(crate) const GREEN_HOT: u32 = rgb(255, 150, 70);
+    pub(crate) const WHITE: u32 = rgb(250, 244, 250);
+    pub(crate) const SOFT: u32 = rgb(200, 170, 205);
+    pub(crate) const DIM: u32 = rgb(150, 125, 160);
+    pub(crate) const EDGE: u32 = rgb(110, 70, 130);
+    pub(crate) const INK: u32 = rgb(30, 8, 40);
 
-    fn wide(text: &str) -> Vec<u16> {
+    pub(crate) fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn dpi() -> i32 {
+    pub(crate) fn dpi() -> i32 {
         // SAFETY: a plain query.
         (unsafe { GetDpiForSystem() } as i32).max(96)
     }
 
-    fn scaled(v: i32) -> i32 {
+    pub(crate) fn scaled(v: i32) -> i32 {
         v * dpi() / 96
     }
 
-    fn rect(at: [i32; 4]) -> RECT {
+    pub(crate) fn rect(at: [i32; 4]) -> RECT {
         RECT { left: scaled(at[0]), top: scaled(at[1]), right: scaled(at[2]), bottom: scaled(at[3]) }
     }
 
@@ -260,7 +260,7 @@ mod window {
 
     /// # Safety
     /// `dc` is a device context to draw into.
-    unsafe fn fill(dc: HDC, r: &RECT, colour: u32) {
+    pub(crate) unsafe fn fill(dc: HDC, r: &RECT, colour: u32) {
         unsafe {
             let brush = CreateSolidBrush(colour);
             FillRect(dc, r, brush);
@@ -270,7 +270,7 @@ mod window {
 
     /// # Safety
     /// `dc` is a device context to draw into.
-    unsafe fn text(dc: HDC, what: &str, at: [i32; 4], size: i32, weight: i32, colour: u32, format: u32) {
+    pub(crate) unsafe fn text(dc: HDC, what: &str, at: [i32; 4], size: i32, weight: i32, colour: u32, format: u32) {
         unsafe {
             let face = wide("Segoe UI");
             let font = CreateFontW(-scaled(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());

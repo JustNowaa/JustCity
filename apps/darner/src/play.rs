@@ -448,7 +448,7 @@ const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performanc
 /// No 1080: with its scene at DLAA's 1920x1080 the Series S title stops during the boot
 /// screens (`Mode::on_console`, #707, #710), so DLAA asked on Series S (the DLSS line,
 /// `--dlss dlaa`, a 1080 saved before) is 720's quality.
-const S_SIZES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
+pub(crate) const S_SIZES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -660,11 +660,12 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 
 /// Runs `darner preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
+/// `all`: every known pipeline; else only the ones earlier runs drew with (the launcher's quick compile).
+pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>, all: bool) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     // In a window of its own (`preload_ui`): how far it is, and a button to play now.
-    let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder)) {
+    let done = match std::env::current_exe().map(|program| crate::preload_ui::run(&program, &folder, all)) {
         Ok(crate::preload_ui::Outcome::Finished(done)) => done,
         Ok(crate::preload_ui::Outcome::PlayNow) => {
             println!(
@@ -679,6 +680,9 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
         }
         Err(e) => Err(e),
     };
+    if done.as_ref().is_ok_and(std::process::ExitStatus::success) {
+        note_prepared(all);
+    }
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
 }
 
@@ -1046,6 +1050,137 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
             k.starts_with("DARNER_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
         .collect()
+}
+
+/// JustCity, for the launcher's window: how far the game is prepared (shaders translated,
+/// pipelines compiled) on this PC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Prepared {
+    No,
+    /// The quick compile, or one from before the title's pipelines were known.
+    Partly,
+    Yes,
+}
+
+/// What the launcher's window starts from.
+pub(crate) struct LauncherStart {
+    /// The menu's file.
+    pub(crate) file: PathBuf,
+    /// The settings a start would read from it (the built-in ones first, as in [`prepare`]).
+    pub(crate) menu: Vec<(String, String)>,
+    /// The title's pipeline book is there: a start recorded pipelines to compile.
+    pub(crate) book: bool,
+    pub(crate) prepared: Prepared,
+    /// Playing now stutters and compiling first helps: the window says so before it starts.
+    pub(crate) warn: bool,
+}
+
+/// Written beside the pipelines by a compile that ran to its end: `all=` and `book=`, 1 or 0.
+const PREPARED_MARK: &str = "justcity-hazirlik.txt";
+
+/// Where the pipelines of the home are kept.
+fn launcher_pipelines(home: &Path) -> PathBuf {
+    std::env::var_os("DARNER_CACHE_DIR").map_or_else(|| home.join("cache"), PathBuf::from).join("pipelines")
+}
+
+/// The bytes of the host pipeline libraries under `dir`.
+fn library_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                library_bytes(&e.path())
+            } else if e.file_name().to_string_lossy().starts_with("host-pipelines.bin") {
+                e.metadata().map_or(0, |m| m.len())
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+/// How far prepared, and whether to warn before playing, from the mark's text (None: no
+/// mark), the libraries' bytes and whether the book is there.
+fn prepared_from(mark: Option<&str>, library: u64, book: bool) -> (Prepared, bool) {
+    // A home from before the mark: a library this large was compiled in full.
+    if library >= 200 << 20 || mark.is_some_and(|m| m.contains("all=1") && m.contains("book=1")) {
+        return (Prepared::Yes, false);
+    }
+    match mark {
+        // Compiled before the title's pipelines were known, and now they are: there is more to do.
+        Some(m) => (Prepared::Partly, book && m.contains("book=0")),
+        None => (Prepared::No, true),
+    }
+}
+
+pub(crate) fn launcher_start() -> Option<LauncherStart> {
+    let home = home().ok()?;
+    let file = home.join("justcity-settings.txt");
+    let text = std::fs::read_to_string(&file)
+        .or_else(|_| std::fs::read_to_string(home.join("darner-settings.txt")))
+        .unwrap_or_default();
+    let mut menu: Vec<(String, String)> = BASE_MENU.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    menu.extend(parse_menu(&text));
+    let pipelines = launcher_pipelines(&home);
+    let book = pipelines.join("known-pipelines.bin").is_file();
+    let mark = std::fs::read_to_string(pipelines.join(PREPARED_MARK)).ok();
+    let (prepared, warn) = prepared_from(mark.as_deref(), library_bytes(&pipelines), book);
+    Some(LauncherStart { file, menu, book, prepared, warn })
+}
+
+/// A compile ran to its end: noted for the launcher's window ([`PREPARED_MARK`]).
+fn note_prepared(all: bool) {
+    let Ok(home) = home() else { return };
+    let pipelines = launcher_pipelines(&home);
+    let book = pipelines.join("known-pipelines.bin").is_file();
+    let _ = std::fs::create_dir_all(&pipelines);
+    let _ = std::fs::write(pipelines.join(PREPARED_MARK), format!("all={} book={}", u8::from(all), u8::from(book)));
+}
+
+/// `text` (the menu's file) with each of `changes` as its line `NAME=value`: in the place
+/// of the name's line, or added at the end.
+fn with_menu_lines(text: &str, changes: &[(&str, &str)]) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    for (name, value) in changes {
+        let new = format!("{name}={value}");
+        let mut placed = false;
+        // A name saved twice: one line of it stays.
+        lines.retain_mut(|line| {
+            if line.split_once('=').is_none_or(|(k, _)| k.trim() != *name) {
+                return true;
+            }
+            if placed {
+                return false;
+            }
+            placed = true;
+            line.clone_from(&new);
+            true
+        });
+        if !placed {
+            lines.push(new);
+        }
+    }
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    out
+}
+
+/// JustCity: the launcher saves `changes` into the menu's file, as the F1 menu would. A
+/// home from before the name change starts from its earlier file, as in [`prepare`].
+pub(crate) fn save_menu(file: &Path, changes: &[(&str, &str)]) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = std::fs::read_to_string(file)
+        .or_else(|_| std::fs::read_to_string(file.with_file_name("darner-settings.txt")))
+        .unwrap_or_else(|_| {
+            format!(
+                "# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n{SETTINGS_VERSION_KEY}={SETTINGS_VERSION}\r\n"
+            )
+        });
+    std::fs::write(file, with_menu_lines(&text, changes))
 }
 
 /// The settings of a start and whether it is the Series S profile: the
@@ -1948,16 +2083,18 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
 /// pipelines were made from it. Without a book a preload has nothing to make,
 /// and the game records one as it plays.
 fn needs_pipelines(pipelines: &Path) -> bool {
-    fn made_in(dir: &Path) -> bool {
-        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                made_in(&e.path())
-            } else {
-                e.file_name().to_string_lossy().starts_with("host-pipelines.bin") && e.metadata().is_ok_and(|m| m.len() > 0)
-            }
-        })
-    }
-    pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines)
+    pipelines.join("known-pipelines.bin").is_file() && !host_pipelines_made(pipelines)
+}
+
+/// A library of made host pipelines is somewhere under `dir`.
+fn host_pipelines_made(dir: &Path) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            host_pipelines_made(&e.path())
+        } else {
+            e.file_name().to_string_lossy().starts_with("host-pipelines.bin") && e.metadata().is_ok_and(|m| m.len() > 0)
+        }
+    })
 }
 
 /// Finds the title, puts the settings into the environment and names the

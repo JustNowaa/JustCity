@@ -8,6 +8,10 @@ mod inspect;
 #[cfg(windows)]
 mod play;
 #[cfg(windows)]
+#[cfg(windows)]
+mod estimate;
+#[cfg(windows)]
+mod launcher_ui;
 mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -652,8 +656,28 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
         // (Read before `prepare` clears the `DARNER_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("DARNER_PRELOAD").is_some_and(|v| v == "1");
+        let mut preload = options.preload || std::env::var_os("DARNER_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("DARNER_CLEAR_SHADERS").is_some_and(|v| v == "1");
+        // JustCity: a double click opens the launcher first: the main settings, and whether
+        // to compile before playing (`launcher_ui`). Not at the F1 menu's restart of a start
+        // that showed it (the mark below is inherited), and not with `DARNER_LAUNCHER=0`.
+        // With the launcher shown the player chose: no preload starts by itself.
+        let (mut all, mut asked) = (true, false);
+        if bare
+            && !preload
+            && !clear
+            && std::env::var_os("JUSTCITY_LAUNCHER_SHOWN").is_none()
+            && std::env::var_os("DARNER_LAUNCHER").is_none_or(|v| v != "0")
+        {
+            // SAFETY: nothing of ours runs beside this thread yet.
+            unsafe { std::env::set_var("JUSTCITY_LAUNCHER_SHOWN", "1") };
+            asked = true;
+            match launcher_ui::run() {
+                launcher_ui::Choice::Play => {}
+                launcher_ui::Choice::Compile { all: every } => (preload, all) = (true, every),
+                launcher_ui::Choice::Quit => return Ok(()),
+            }
+        }
         let named_cache = std::env::var_os("DARNER_CACHE_DIR").is_some();
         let own_console = play::console_is_ours();
         let done = play::prepare(options).and_then(|ready| {
@@ -666,8 +690,8 @@ fn main() -> Result<()> {
             // An explicit request also runs when the automatic preload already completed.
             // (After the clearing above: a cache left without made pipelines is preloaded as well, #4176.)
             let mark = play::preload_needed(&ready);
-            if preload || mark.is_some() {
-                play::preload(&ready.exe, mark.as_deref());
+            if preload || (mark.is_some() && !asked) {
+                play::preload(&ready.exe, mark.as_deref(), all);
             }
             darner_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.

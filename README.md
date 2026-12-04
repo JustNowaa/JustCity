@@ -7,11 +7,15 @@
 same licence (GPL-3.0-or-later). All of Darner's copyright and credit lines are kept: see
 [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
 
+Destek olmak istersen / to support JustCity: <https://buymeacoffee.com/justnowaaac>
+
 What JustCity changes:
 
 - The program is `JustCity.exe`, with its own icon, window titles and Turkish menus.
-- It starts with one tested set of picture settings (below), and the first start prepares the
-  shaders and pipelines in a window before the game opens.
+- A double click opens the launcher: the main picture settings, a rough guess of the frame rate
+  for them on this PC, and a button that prepares the game (translates its shaders and compiles
+  its pipelines) so that it does not stutter. Playing unprepared asks first.
+- It starts with one tested set of picture settings (below).
 - Settings, saves, caches and logs are in `%LOCALAPPDATA%\JustCity` (or the folder written in
   `ev-klasoru.txt` beside the program, or the one `DARNER_HOME` names). The settings file is
   `justcity-settings.txt`, the play logs are `justcity-play-<date>-<time>-<number>.log`.
