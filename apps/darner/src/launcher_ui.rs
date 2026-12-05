@@ -25,11 +25,29 @@ pub(crate) enum Choice {
     Quit,
 }
 
+/// A row of the window: the variable saved, its name, the values it takes (saved, shown) and
+/// what it does (said under the rows while the pointer is on it).
+#[derive(Clone)]
 struct Row {
+    var: String,
+    label: String,
+    values: Vec<(String, String)>,
+    about: String,
+}
+
+/// A page of rows: [`PER_PAGE`] at most.
+struct Page {
+    name: String,
+    rows: Vec<Row>,
+}
+
+/// A row of the window's own: its texts in Turkish ([`crate::lang::l`] has the English), and
+/// what it does in both.
+struct Own {
     var: &'static str,
     label: &'static str,
-    /// The value saved, and how the window names it.
     values: &'static [(&'static str, &'static str)],
+    about: (&'static str, &'static str),
 }
 
 const CONSOLE: &str = "DARNER_MENU_CONSOLE";
@@ -37,21 +55,29 @@ const RES: &str = "DARNER_MENU_RES";
 const S_RES: &str = "DARNER_MENU_S_RES";
 const DLSS: &str = "DARNER_MENU_DLSS";
 const PRESET: &str = "DARNER_MENU_PRESET";
+/// The scene's size as a share of the picture's (`darner-gpu`, `streamline::custom_scale`).
+const SCALE: &str = "DARNER_DLSS_SCALE";
+/// The rows a page shows.
+const PER_PAGE: usize = 8;
 
-/// The rows, with the values the F1 menu has for them (`darner-gpu`, `host/menu.rs`).
-const ROWS: &[Row] = &[
-    Row { var: CONSOLE, label: "Grafik profili", values: &[("series-s", "Hızlı (Series S)"), ("series-x", "Kaliteli (Series X)")] },
-    Row {
-        var: S_RES,
-        label: "Sahne çözünürlüğü (Hızlı)",
-        values: &[("720", "1280x720"), ("626", "1113x626"), ("540", "960x540"), ("360", "640x360 (kollar titrer)")],
+/// The first page: what is changed most.
+const GENERAL: &[Own] = &[
+    Own {
+        var: CONSOLE,
+        label: "Grafik profili",
+        values: &[("series-s", "Hızlı (Series S)"), ("series-x", "Kaliteli (Series X)")],
+        about: (
+            "Oyunun hangi konsol sürümü gibi çalışacağı. Hızlı (Series S): 1920x1080 görüntü, daha az bellek, daha çok FPS. Kaliteli (Series X): daha keskin, daha ağır.",
+            "Which console the game runs as. Fast (Series S): a 1920x1080 picture, less memory, more FPS. Quality (Series X): sharper and heavier.",
+        ),
     },
-    Row {
+    Own {
         var: RES,
         label: "Çözünürlük (Kaliteli)",
         values: &[("1440", "2560x1440"), ("1080to1440", "1920x1080 → 2560x1440"), ("4k", "3840x2160")],
+        about: ("Kaliteli profilin görüntü boyutu. Hızlı profilde görüntü 1920x1080'dir.", "The picture's size in the Quality profile. In the Fast profile the picture is 1920x1080."),
     },
-    Row {
+    Own {
         var: DLSS,
         label: "DLSS",
         values: &[
@@ -62,28 +88,189 @@ const ROWS: &[Row] = &[
             ("dlaa", "DLAA (yerel)"),
             ("off", "Kapalı"),
         ],
+        about: (
+            "NVIDIA DLSS: oyun küçük bir sahne çizer, DLSS büyütür. RTX kart ister. Kapalıyken sahne boyutu seçilemez.",
+            "NVIDIA DLSS: the game draws a smaller scene and DLSS upscales it. Needs an RTX card. Off, the scene's size cannot be chosen.",
+        ),
     },
-    Row {
+    Own {
+        var: SCALE,
+        label: "Sahne çözünürlüğü (DLSS)",
+        values: &[
+            ("", "DLSS modunun kendi boyutu"),
+            ("66", "66"),
+            ("63", "63"),
+            ("60", "60"),
+            ("58", "58"),
+            ("55", "55"),
+            ("52", "52"),
+            ("50", "50"),
+            ("47", "47"),
+            ("44", "44"),
+            ("41", "41"),
+            ("38", "38"),
+            ("35", "35"),
+            ("33", "33"),
+        ],
+        about: (
+            "Oyunun çizdiği sahnenin boyutu, görüntünün yüzdesi olarak: DLSS modlarının sabit boyutları yerine dilediğini seç. Küçüldükçe FPS artar, görüntü yumuşar. DLSS açıkken çalışır; %66'dan büyüğüne oyunun belleği yetmez.",
+            "The size of the scene the game draws, as a share of the picture: any size in place of the DLSS modes' fixed ones. Smaller is faster and softer. Works with DLSS on; the game has no memory for more than 66%.",
+        ),
+    },
+    Own {
         var: "DARNER_TEXTURE_QUALITY",
         label: "Doku kalitesi",
         values: &[("", "Tam"), ("high", "Yüksek"), ("medium", "Orta"), ("half", "Yarım"), ("low", "Düşük (en az bellek)")],
+        about: (
+            "Büyük dokuların en keskin katmanları ekran kartına alınmaz: daha az ekran kartı belleği. 6 GB kartlarda Orta önerilir.",
+            "The sharpest levels of large textures are left off the card: less video memory. Medium is the one for 6 GB cards.",
+        ),
     },
-    Row {
+    Own {
         var: "DARNER_MENU_FRAMEGEN",
         label: "Frame generation",
         values: &[("0", "Kapalı"), ("2", "2x"), ("3", "3x"), ("4", "4x"), ("5", "5x"), ("6", "6x")],
+        about: (
+            "Oyunun kareleri arasına üretilmiş kareler ekler: daha akıcı görüntü, biraz daha gecikme. 3x ve üstü RTX 50 ister. Türü: Kare üretimi sayfasında.",
+            "Adds made frames between the game's: smoother motion, a little more delay. 3x and more need an RTX 50. Its type: on the Frame generation page.",
+        ),
     },
-    Row {
-        var: "DARNER_MENU_FG_TYPE",
-        label: "Frame generation türü",
-        values: &[("auto", "Otomatik"), ("dlss", "DLSS"), ("fsr", "FSR 3 (eski kartlar)"), ("fsr4", "FSR 4 (deneysel)")],
-    },
-    Row {
+    Own {
         var: "DARNER_MENU_FPS",
         label: "FPS sınırı",
         values: &[("1000", "Sınırsız"), ("120", "120"), ("60", "60"), ("30", "30")],
+        about: ("Saniyede en çok kaç kare gösterileceği. Sınır kareleri eşitler, kartı serin tutar.", "The most frames a second shown. A limit evens the frames and keeps the card cooler."),
+    },
+    Own {
+        var: "DARNER_VICE_MOD",
+        label: "Vice modu",
+        values: &[("", "Açık"), ("0", "Kapalı")],
+        about: (
+            "mods klasöründeki Vice modu (ViceHook, ViceMenu, NowaTune). Kapalı: dosyalar yerinde kalır, oyun onları yüklemeden açılır.",
+            "The Vice mod in the mods folder (ViceHook, ViceMenu, NowaTune). Off: the files stay, the game starts without loading them.",
+        ),
     },
 ];
+
+/// Added to the menu's frame generation page.
+const WITH_FRAMEGEN: &[Own] = &[Own {
+    var: "DARNER_REFLEX",
+    label: "NVIDIA Reflex",
+    values: &[("", "Kapalı"), ("1", "Açık"), ("2", "Açık + Boost")],
+    about: (
+        "Düşük gecikme: kare, sürücünün söylediği anda başlar. DLSS frame generation'ın çalıştığı kartlarda (RTX 40 ve sonrası) etkilidir; frame generation açıkken zaten açıktır.",
+        "Low latency: a frame begins when the driver says. Works on cards that run DLSS frame generation (RTX 40 and later); with frame generation on it is on already.",
+    ),
+}];
+
+/// The rows a preset of the menu sets: changing one by hand makes the preset "custom".
+const PRESET_ROWS: [&str; 10] = [
+    CONSOLE,
+    RES,
+    S_RES,
+    DLSS,
+    "DARNER_MENU_RT",
+    "DARNER_AMBIENT",
+    "DARNER_AMBIENT_SPECULAR",
+    "DARNER_AMBIENT_AIR",
+    "DARNER_PAINTED_EVERY",
+    "DARNER_TEXTURE_QUALITY",
+];
+
+/// A text of the F1 menu (capitals only, as its font has them) as a window's text: small
+/// letters, the names that are capitals kept, the first letter of each sentence a capital.
+fn pretty(text: &str, turkish: bool) -> String {
+    const KEEP: [&str; 30] = [
+        "DLSS", "DLAA", "FSR", "FPS", "GPU", "CPU", "RAM", "VRAM", "NIS", "MFG", "RTX", "PC", "GB", "KB", "MB", "HDR", "NVIDIA", "AMD",
+        "IME", "HUD", "X", "S", "K", "J", "M", "L", "TR", "EN", "OK", "ID",
+    ];
+    let lower = |word: &str| -> String {
+        word.chars()
+            .flat_map(|c| match c {
+                'I' if turkish => vec!['ı'],
+                'İ' => vec!['i'],
+                c => c.to_lowercase().collect(),
+            })
+            .collect()
+    };
+    let core = |word: &str| -> String { word.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let mut out = String::new();
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let (head, tail) = word.split_once('\'').map_or((word, None), |(h, t)| (h, Some(t)));
+        let name = core(head);
+        let digits = name.chars().any(|c| c.is_ascii_digit());
+        let kept = KEEP.contains(&name.as_str()) || (digits && !name.starts_with(|c: char| c.is_ascii_digit()));
+        out.push_str(&if kept { head.to_owned() } else { lower(head) });
+        if let Some(tail) = tail {
+            out.push('\'');
+            out.push_str(&lower(tail));
+        }
+    }
+    // A capital at the start, and after each full stop.
+    let mut said = String::with_capacity(out.len());
+    let (mut capital, mut stop) = (true, false);
+    for c in out.chars() {
+        if stop && c == ' ' {
+            capital = true;
+        }
+        stop = c == '.';
+        if capital && c.is_alphabetic() {
+            match c {
+                'i' if turkish => said.push('İ'),
+                'ı' => said.push('I'),
+                c => said.extend(c.to_uppercase()),
+            }
+            capital = false;
+        } else {
+            said.push(c);
+            if c.is_alphanumeric() {
+                capital = false;
+            }
+        }
+    }
+    said
+}
+
+/// The window's pages in the language chosen: its own first page, then every page of the F1
+/// menu with all its rows (`darner_hle::launcher_rows`), [`PER_PAGE`] rows a page.
+fn pages() -> Vec<Page> {
+    let turkish = crate::lang::turkish();
+    let l = crate::lang::l;
+    let own = |o: &Own| Row {
+        var: o.var.to_owned(),
+        label: l(o.label).to_owned(),
+        values: o.values.iter().map(|(v, s)| ((*v).to_owned(), l(s).to_owned())).collect(),
+        about: crate::lang::t(o.about.0, o.about.1).to_owned(),
+    };
+    let menu = |s: &'static str| -> &'static str { if turkish { darner_hle::launcher_text(s).unwrap_or(s) } else { s } };
+    let say = |s: &'static str| pretty(menu(s), turkish);
+    let mut pages = vec![Page { name: l("Genel").to_owned(), rows: GENERAL.iter().map(own).collect() }];
+    let rows = darner_hle::launcher_rows();
+    for (page, name) in darner_hle::launcher_pages() {
+        let mut of: Vec<Row> = rows
+            .iter()
+            .filter(|r| r.page == page)
+            .map(|r| Row {
+                var: r.var.to_owned(),
+                label: say(r.label),
+                values: r.values.iter().map(|(v, s)| ((*v).to_owned(), say(s))).collect(),
+                about: pretty(&r.about.iter().filter(|line| !line.is_empty()).map(|line| menu(line)).collect::<Vec<_>>().join(" "), turkish),
+            })
+            .collect();
+        if page == "framegen" {
+            of.extend(WITH_FRAMEGEN.iter().map(own));
+        }
+        let parts = of.chunks(PER_PAGE).count();
+        for (i, part) in of.chunks(PER_PAGE).enumerate() {
+            let name = if parts > 1 { format!("{} {}/{parts}", say(name), i + 1) } else { say(name) };
+            pages.push(Page { name, rows: part.to_vec() });
+        }
+    }
+    pages
+}
 
 struct State {
     file: PathBuf,
@@ -98,6 +285,35 @@ struct State {
     pc: Pc,
     /// The last save failed: said in the window.
     failed: bool,
+    /// The rows, by page ([`pages`]), and the page shown.
+    pages: Vec<Page>,
+    page: usize,
+    /// AMD's files for FSR 3 frame generation are on this PC, and the upscaler FSR 4 needs
+    /// with them ([`crate::play::fsr_files`]).
+    fsr: (bool, bool),
+}
+
+/// What is missing for the frame generation chosen, to say in the window; `None`: nothing.
+fn fsr_note(menu: &[(String, String)], fsr: (bool, bool)) -> Option<&'static str> {
+    if saved(menu, "DARNER_MENU_FRAMEGEN") == "0" {
+        return None;
+    }
+    let t = crate::lang::t;
+    match (saved(menu, "DARNER_MENU_FG_TYPE"), fsr) {
+        ("fsr", (false, _)) => Some(t(
+            "FSR 3 seçili ama AMD'nin dosyaları bu bilgisayarda yok: OYNA'dan sonra açılan siyah pencerede indirme sorusuna Y de (AMD'nin GitHub'ından, 30 MB). İnmeden frame generation çalışmaz. FSR 3 ayrıca DLSS'in açık olmasını ister.",
+            "FSR 3 is chosen but AMD's files are not on this PC: answer Y to the download question in the black window after PLAY (from AMD's GitHub, 30 MB). Without them frame generation stays off. FSR 3 also needs DLSS on.",
+        )),
+        ("fsr", _) if saved(menu, DLSS) == "off" => Some(t(
+            "FSR 3 frame generation DLSS'in büyütmesiyle çalışır: DLSS kapalıyken çalışmaz. DLSS'i olmayan kartlarda FSR 4'ü seç.",
+            "FSR 3 frame generation works with DLSS's upscaling: not with DLSS off. On a card without DLSS choose FSR 4.",
+        )),
+        ("fsr4", (_, false)) => Some(t(
+            "FSR 4 seçili ama AMD'nin dosyaları eksik: amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll ve amd_fidelityfx_upscaler_dx12.dll, JustCity.exe'nin yanındaki fidelityfx klasöründe olmalı (AMD FidelityFX SDK).",
+            "FSR 4 is chosen but AMD's files are missing: amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll and amd_fidelityfx_upscaler_dx12.dll belong in the fidelityfx folder beside JustCity.exe (AMD FidelityFX SDK).",
+        )),
+        _ => None,
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -105,7 +321,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static CHOICE: AtomicU8 = AtomicU8::new(0);
 /// What is under the pointer: 0 nothing, 1 to 4 the buttons ([`CHOICE`]), 5 to 7 the
 /// question's (prepare, play anyway, back), `10 + 2 * row` the row's "previous", one more
-/// its "next".
+/// its "next", 40 and 41 the page before and the page after.
 static HOVER: AtomicU8 = AtomicU8::new(0);
 /// The question before playing unprepared is up.
 static ASKING: AtomicBool = AtomicBool::new(false);
@@ -118,7 +334,15 @@ fn saved<'a>(menu: &'a [(String, String)], var: &str) -> &'a str {
 /// the preset no longer one of the menu's, and the Series S scene size and the DLSS mode
 /// kept matched as the F1 menu keeps them (with DLSS on, the size is its mode).
 fn changes(menu: &[(String, String)], var: &str, value: &str) -> Vec<(String, String)> {
-    let mut out = vec![(var.to_owned(), value.to_owned()), (PRESET.to_owned(), "custom".to_owned())];
+    let mut out = vec![(var.to_owned(), value.to_owned())];
+    if var == PRESET {
+        // A preset of the menu: the rows it sets, as F1 sets them.
+        out.extend(darner_hle::launcher_preset(value).iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+        return out;
+    }
+    if PRESET_ROWS.contains(&var) {
+        out.push((PRESET.to_owned(), "custom".to_owned()));
+    }
     let pairs = crate::play::S_SIZES;
     if var == S_RES && saved(menu, DLSS) != "off" {
         if let Some((_, mode)) = pairs.iter().find(|(h, _)| *h == value) {
@@ -135,21 +359,61 @@ fn changes(menu: &[(String, String)], var: &str, value: &str) -> Vec<(String, St
 
 /// The value `steps` after (or before) the saved one in the row; the first for a saved value
 /// the row does not have.
-fn stepped(row: &Row, now: &str, steps: isize) -> &'static str {
+fn stepped(row: &Row, now: &str, steps: isize) -> String {
     let n = row.values.len() as isize;
-    let at = row.values.iter().position(|(v, _)| *v == now).map_or(0, |i| (i as isize + steps).rem_euclid(n));
-    row.values[at as usize].0
+    if n == 0 {
+        return now.to_owned();
+    }
+    // A row nothing was saved for steps from play mode's own value, the one shown.
+    let from = |value: &str| row.values.iter().position(|(v, _)| v == value);
+    let at = from(now)
+        .or_else(|| now.is_empty().then(|| crate::play::default_of(&row.var).and_then(from)).flatten())
+        .map_or(0, |i| (i as isize + steps).rem_euclid(n));
+    row.values[at as usize].0.clone()
 }
 
 fn step(row: usize, steps: isize) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else { return };
-    let row = &ROWS[row];
-    let value = stepped(row, saved(&state.menu, row.var), steps);
-    let lines = changes(&state.menu, row.var, value);
+    let Some(row) = state.pages.get(state.page).and_then(|p| p.rows.get(row)).cloned() else { return };
+    let value = stepped(&row, saved(&state.menu, &row.var), steps);
+    let lines = changes(&state.menu, &row.var, &value);
     let pairs: Vec<(&str, &str)> = lines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     state.failed = crate::play::save_menu(&state.file, &pairs).is_err();
     state.menu.extend(lines);
+}
+
+/// The page `steps` after the one shown, around.
+fn turn_page(steps: isize) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = state.as_mut() else { return };
+    let n = state.pages.len().max(1) as isize;
+    state.page = (state.page as isize + steps).rem_euclid(n) as usize;
+}
+
+/// How the window names a row's saved value: its name in the row, or the value itself; the
+/// scene's size as its share and its pixels for the picture of the profile chosen.
+fn shown_value(row: &Row, menu: &[(String, String)]) -> String {
+    let now = saved(menu, &row.var);
+    if row.var == SCALE
+        && let Ok(percent) = now.parse::<u32>()
+    {
+        let (w, h) = match (saved(menu, CONSOLE) != "series-x", saved(menu, RES)) {
+            (true, _) => (1920, 1080),
+            (false, "4k") => (3840, 2160),
+            (false, _) => (2560, 1440),
+        };
+        return format!("%{percent}  ·  {}x{}", w * percent / 100, h * percent / 100);
+    }
+    let named = |value: &str| row.values.iter().find(|(v, _)| v == value).map(|(_, s)| s.clone());
+    if let Some(name) = named(now) {
+        return name;
+    }
+    if !now.is_empty() {
+        return now.to_owned();
+    }
+    // Nothing saved: what play mode starts with, as F1 shows it in the game.
+    crate::play::default_of(&row.var).and_then(named).unwrap_or_else(|| crate::lang::l("Varsayılan").to_owned())
 }
 
 /// "18-23" for a range, "18" when it is one number.
@@ -254,6 +518,7 @@ fn switch_language() {
     let Some(state) = state.as_mut() else { return };
     state.failed = crate::play::save_menu(&state.file, &[("DARNER_LANG", code)]).is_err();
     state.menu.push(("DARNER_LANG".to_owned(), code.to_owned()));
+    state.pages = pages();
 }
 
 /// Shows the launcher and returns the choice. Play when it cannot be shown.
@@ -268,6 +533,9 @@ pub(crate) fn run() -> Choice {
         warn: start.warn,
         pc: pc::find(),
         failed: false,
+        pages: pages(),
+        page: 0,
+        fsr: crate::play::fsr_files(),
     });
     CHOICE.store(0, Ordering::Relaxed);
     HOVER.store(0, Ordering::Relaxed);
@@ -285,8 +553,8 @@ pub(crate) fn run() -> Choice {
 
 mod window {
     use super::{
-        ASKING, CHOICE, CONSOLE, HOVER, Ordering, Prepared, RES, ROWS, S_RES, STATE, State, estimate, guess_lines, prepared_lines,
-        saved, short_name, step, switch_language,
+        ASKING, CHOICE, CONSOLE, DLSS, HOVER, Ordering, PER_PAGE, Prepared, RES, S_RES, SCALE, STATE, State, estimate, guess_lines,
+        fsr_note, prepared_lines, saved, short_name, shown_value, step, switch_language, turn_page,
     };
     use crate::preload_ui::window::{
         BACK, DIM, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_VCENTER, EDGE, GREEN, GREEN_HOT, INK, SOFT, TRACK, VK_RETURN, WHITE, fill,
@@ -333,12 +601,14 @@ mod window {
 
     /// The buttons by their number in `HOVER`, where they are and what they say: play,
     /// quit, the quick compile, compile all.
-    const BUTTONS: [(u8, [i32; 4], &str); 4] = [
+    /// (No quick compile any more: the game is entered with every pipeline made.)
+    const BUTTONS: [(u8, [i32; 4], &str); 3] = [
         (1, [RIGHT - 190, 550, RIGHT, 592], "OYNA"),
         (2, [LEFT, 550, LEFT + 96, 592], "Çık"),
-        (3, [RIGHT - 16 - 112, READY[3] - 50, RIGHT - 16, READY[3] - 16], "Hızlı hazırla"),
-        (4, [SIDE + 16, READY[3] - 50, RIGHT - 16 - 112 - 10, READY[3] - 16], "Hazırla (önerilen)"),
+        (4, [SIDE + 16, READY[3] - 50, RIGHT - 16, READY[3] - 16], "Hazırla (tüm shader ve pipeline'lar)"),
     ];
+    /// The page's name, with the page before on its left half and the page after on its right.
+    const PAGES: [i32; 4] = [LEFT, 160, VALUE.1, 188];
     /// The TR/EN switch, in the sky. 8 in `HOVER`.
     const LANGUAGE: [i32; 4] = [RIGHT - 78, 10, RIGHT, 36];
     /// The question's: prepare, back.
@@ -365,7 +635,12 @@ mod window {
         if inside(rect(LANGUAGE)) {
             return 8;
         }
-        for row in 0..ROWS.len() {
+        let r = rect(PAGES);
+        if inside(r) {
+            return 40 + u8::from(x >= (r.left + r.right) / 2);
+        }
+        let rows = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.pages.get(s.page).map(|p| p.rows.len())).unwrap_or(0);
+        for row in 0..rows.min(PER_PAGE) {
             let r = rect(value_box(row));
             if inside(r) {
                 return 10 + 2 * row as u8 + u8::from(x >= (r.left + r.right) / 2);
@@ -566,26 +841,50 @@ mod window {
             fill(dc, client, BACK);
             SetBkMode(dc, 1);
             header(dc, client.right);
-            text(dc, "GRAFİK AYARLARI", [LEFT, 166, VALUE.1, 186], 12, 700, PINK, DT_LEFT);
-            for (i, row) in ROWS.iter().enumerate() {
-                // The size of the profile that is not chosen changes nothing: dimmed.
-                let unused = (row.var == S_RES && !series_s) || (row.var == RES && series_s);
+            // The page: its name and its number, the arrows turn it.
+            let turning = (!asking && (40..=41).contains(&hover)).then_some(hover - 40);
+            round(dc, PAGES, 12, if turning.is_some() { TRACK } else { PANEL }, if turning.is_some() { PINK } else { EDGE });
+            let page = state.pages.get(state.page);
+            let name = page.map_or(String::new(), |p| format!("{}   ·   {} / {}", p.name, state.page + 1, state.pages.len()));
+            text(dc, &name, PAGES, 13, 700, PINK, DT_CENTER | DT_VCENTER);
+            let turn = |side: u8| if turning == Some(side) { ORANGE } else { SOFT };
+            text(dc, "‹", [PAGES[0] + 2, PAGES[1], PAGES[0] + 32, PAGES[3] - 3], 20, 700, turn(0), DT_CENTER | DT_VCENTER);
+            text(dc, "›", [PAGES[2] - 32, PAGES[1], PAGES[2] - 2, PAGES[3] - 3], 20, 700, turn(1), DT_CENTER | DT_VCENTER);
+            let rows = page.map_or(&[][..], |p| &p.rows[..]);
+            let dlss = saved(&state.menu, DLSS);
+            for (i, row) in rows.iter().enumerate().take(PER_PAGE) {
+                // The size of the profile that is not chosen changes nothing: dimmed. So is the
+                // scene's own size without DLSS to upscale it.
+                let unused = (row.var == S_RES && !series_s)
+                    || (row.var == RES && series_s)
+                    || (row.var == SCALE && matches!(dlss, "off" | "dlaa"));
                 let at = value_box(i);
-                text(dc, row.label, [LEFT, at[1], VALUE.0 - 8, at[3]], 14, 400, if unused { DIM } else { SOFT }, DT_LEFT | DT_VCENTER);
-                let over = (!asking && hover >= 10 && usize::from(hover - 10) / 2 == i).then_some((hover - 10) % 2);
+                // (A long name of the menu's in a smaller size, so that it fits before the box.)
+                let size = match row.label.chars().count() {
+                    0..=27 => 14,
+                    28..=33 => 12,
+                    _ => 10,
+                };
+                text(dc, &row.label, [LEFT, at[1], VALUE.0 - 8, at[3]], size, 400, if unused { DIM } else { SOFT }, DT_LEFT | DT_VCENTER);
+                let over = (!asking && (10..40).contains(&hover) && usize::from(hover - 10) / 2 == i).then_some((hover - 10) % 2);
                 round(dc, at, 12, if over.is_some() { TRACK } else { CARD }, if over.is_some() { PINK } else { EDGE });
-                let now = saved(&state.menu, row.var);
-                let shown = row.values.iter().find(|(v, _)| *v == now).map_or(now, |(_, s)| *s);
-                text(dc, shown, at, 14, 600, if unused { DIM } else { WHITE }, DT_CENTER | DT_VCENTER);
+                let shown = shown_value(row, &state.menu);
+                text(dc, &shown, at, 14, 600, if unused { DIM } else { WHITE }, DT_CENTER | DT_VCENTER);
                 let arrow = |side: u8| if over == Some(side) { ORANGE } else { DIM };
                 text(dc, "‹", [at[0] + 2, at[1], at[0] + 32, at[3] - 3], 20, 700, arrow(0), DT_CENTER | DT_VCENTER);
                 text(dc, "›", [at[2] - 32, at[1], at[2] - 2, at[3] - 3], 20, 700, arrow(1), DT_CENTER | DT_VCENTER);
             }
-            let under = ROW_TOP + ROW_STEP * ROWS.len() as i32 + 2;
+            let under = ROW_TOP + ROW_STEP * PER_PAGE as i32 + 2;
+            // Under the rows: what the row under the pointer does.
+            let pointed = (!asking && (10..40).contains(&hover)).then(|| rows.get(usize::from(hover - 10) / 2)).flatten();
             if state.failed {
                 text(dc, "Ayar kaydedilemedi: ayar dosyasına yazılamıyor.", [LEFT, under, VALUE.1, under + 20], 12, 400, AMBER, DT_LEFT);
+            } else if let Some(row) = pointed.filter(|r| !r.about.is_empty()) {
+                para(dc, &row.about, [LEFT, under - 2, VALUE.1, 548], 12, SOFT);
+            } else if let Some(note) = fsr_note(&state.menu, state.fsr) {
+                para(dc, note, [LEFT, under - 2, VALUE.1, 548], 12, AMBER);
             } else {
-                text(dc, "Değişiklikler anında kaydedilir. Daha fazla ayar: oyunda F1.", [LEFT, under, VALUE.1, under + 20], 12, 400, DIM, DT_LEFT);
+                para(dc, "Değişiklikler anında kaydedilir. F1 menüsündeki bütün ayarlar burada: sayfayı üstteki oklarla çevir.", [LEFT, under, VALUE.1, 548], 12, DIM);
             }
             // The language switch: the one in use is bright.
             let turkish = crate::lang::turkish();
@@ -669,6 +968,11 @@ mod window {
                         7 => back(),
                         8 => {
                             switch_language();
+                            redraw();
+                        }
+                        page @ 40..=41 => {
+                            turn_page(if page == 41 { 1 } else { -1 });
+                            HOVER.store(thing_at(x, y), Ordering::Relaxed);
                             redraw();
                         }
                         arrow => {
@@ -765,7 +1069,8 @@ mod tests {
 
     #[test]
     fn a_row_steps_through_its_values_and_wraps() {
-        let dlss = ROWS.iter().find(|r| r.var == DLSS).unwrap();
+        let all = pages();
+        let dlss = all[0].rows.iter().find(|r| r.var == DLSS).unwrap();
         assert_eq!(stepped(dlss, "quality", 1), "balanced");
         assert_eq!(stepped(dlss, "quality", -1), "off");
         assert_eq!(stepped(dlss, "off", 1), "quality");
@@ -789,9 +1094,48 @@ mod tests {
     }
 
     #[test]
+    fn every_setting_of_the_menu_has_its_row() {
+        let all = pages();
+        assert!(all.iter().all(|p| !p.rows.is_empty() && p.rows.len() <= PER_PAGE));
+        let has = |var: &str| all.iter().any(|p| p.rows.iter().any(|r| r.var == var));
+        for row in darner_hle::launcher_rows() {
+            assert!(has(row.var), "{} has no row", row.var);
+        }
+        assert!(has(SCALE) && has("DARNER_REFLEX") && has("DARNER_VICE_MOD"));
+    }
+
+    #[test]
+    fn a_preset_sets_its_rows_and_a_row_of_one_makes_it_custom() {
+        let has = |out: &[(String, String)], k: &str, v: &str| out.iter().any(|(a, b)| a == k && b == v);
+        let out = changes(&[], PRESET, "low");
+        assert!(has(&out, PRESET, "low") && has(&out, CONSOLE, "series-s") && has(&out, DLSS, "performance"));
+        assert!(has(&changes(&[], CONSOLE, "series-x"), PRESET, "custom"));
+        // a row no preset sets leaves the preset alone
+        assert_eq!(changes(&[], "DARNER_VICE_MOD", "0").len(), 1);
+    }
+
+    #[test]
+    fn the_menu_capitals_are_said_as_text() {
+        assert_eq!(pretty("FRAME GENERATION", false), "Frame generation");
+        assert_eq!(pretty("STATS PANEL (F3)", false), "Stats panel (F3)");
+        assert_eq!(pretty("DLSS MODEL", false), "DLSS model");
+        assert_eq!(pretty("1920X1080 TO 2560X1440", false), "1920x1080 to 2560x1440");
+        assert_eq!(pretty("IŞIK TAHMİNİ", true), "Işık tahmini");
+        assert_eq!(pretty("ONE. TWO", false), "One. Two");
+    }
+
+    #[test]
+    fn the_scene_size_is_shown_in_pixels() {
+        let all = pages();
+        let scale = all[0].rows.iter().find(|r| r.var == SCALE).unwrap();
+        assert_eq!(shown_value(scale, &menu(&[(CONSOLE, "series-s"), (SCALE, "50")])), "%50  ·  960x540");
+        assert_eq!(shown_value(scale, &menu(&[(CONSOLE, "series-x"), (RES, "1440"), (SCALE, "50")])), "%50  ·  1280x720");
+    }
+
+    #[test]
     fn names_and_numbers_are_said_shortly() {
         assert_eq!(short_name("NVIDIA GeForce RTX 4050 Laptop GPU"), "RTX 4050 Laptop GPU");
-        assert_eq!(short_name("13th Gen Intel(R) Core(TM) i5-13500H"), "Intel Core i5-13500H");
+        assert_eq!(short_name("13th Gen Intel(R) Core(TM) i5-13500H"), "i5-13500H");
         assert_eq!(short_name(""), "bilinmiyor");
         assert_eq!(range((18, 23)), "18–23");
         let e = Estimate { rendered: (16, 21), shown: Some((27, 35)), cpu_bound: true, short_of_memory: false };

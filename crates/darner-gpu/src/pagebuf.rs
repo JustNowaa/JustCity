@@ -684,6 +684,12 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
             _ => {}
         }
     }
+    if place == Where::Direct && spare_heaps() && pc_tiles() {
+        let free: u32 = pool.iter().flatten().filter(|h| !h.card && !h.closing && h.cpu != 0).map(Heap::free_tiles).sum();
+        if free < SPARE_LOW {
+            heap_ahead(device);
+        }
+    }
     if place == Where::CardOnly {
         return (!runs.is_empty()).then_some(runs);
     }
@@ -695,6 +701,66 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
     }
     Some(runs)
 }
+
+/// JustCity: whether a heap in the PC's memory is kept ready for the windows written straight
+/// into their tiles (`DARNER_PAGE_SPARE_HEAP=0`: not, as before): a heap that is free whole
+/// stays while it is the only such one, and when under [`SPARE_LOW`] tiles are free in the
+/// heaps the CPU sees, the next heap is made by a thread of its own ([`heap_ahead`]). Before,
+/// the thread that submits made it where a refresh found no tile: a heap of 64 MiB and a
+/// buffer placed over it, waited for there. On an RTX 4050 Laptop 116 of the 134 samples a
+/// profile took inside [`take_from`] fell in frames 1.6 times the usual and longer.
+fn spare_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PAGE_SPARE_HEAP").is_none_or(|v| v != "0"))
+}
+
+/// Under this many free tiles (16 MiB) in the heaps the CPU sees, one more heap is made ahead.
+const SPARE_LOW: u32 = 256;
+
+/// A device handed to the thread that makes a heap ahead.
+struct Ahead(ID3D12Device);
+// SAFETY: the device's methods may be called from any thread (Direct3D 12 devices are free-threaded).
+unsafe impl Send for Ahead {}
+
+/// Makes one heap in the PC's memory with its mapped buffer on a thread of its own and adds
+/// it to the pool; one at a time, and none with the PC's commit nearly gone.
+fn heap_ahead(device: &ID3D12Device) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if FAILED.load(Ordering::Relaxed) || crate::residency::critical_commit() || BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let device = Ahead(device.clone());
+    let made = std::thread::Builder::new().name("darner-tiles-ahead".into()).spawn(move || {
+        let device = device;
+        let heap = make_heap(&device.0, false).and_then(|heap| {
+            let placed = placed_over(&device.0, &heap);
+            if placed.is_none() {
+                STATS[5].fetch_sub(HEAP_BYTES, Ordering::Relaxed);
+            }
+            placed.map(|(placed, cpu)| Heap { heap, free: vec![(0, HEAP_TILES)], card: false, cpu: cpu as usize, _placed: Some(placed), closing: false })
+        });
+        match heap {
+            Some(heap) => {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                match pool.iter().position(Option::is_none) {
+                    Some(place) => pool[place] = Some(heap),
+                    None => pool.push(Some(heap)),
+                }
+                let n = STATS_AHEAD.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::info!(n, "page buffers: a heap in the PC's memory made ahead, off the submitting thread (DARNER_PAGE_SPARE_HEAP)");
+            }
+            None => FAILED.store(true, Ordering::Relaxed),
+        }
+        BUSY.store(false, Ordering::Release);
+    });
+    if made.is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// Heaps made ahead ([`heap_ahead`]).
+pub(crate) static STATS_AHEAD: AtomicU64 = AtomicU64::new(0);
 
 /// Gives runs (the heap's place, first tile, tiles) back; runs that touch
 /// become one. A heap with every tile free goes back, unless it is the only
@@ -728,7 +794,17 @@ fn give_back_locked(pool: &mut [Option<Heap>], runs: &[(usize, u32, u32)]) {
         }
         h.free = joined;
         let card = h.card;
-        if h.free_tiles() == HEAP_TILES && pool.iter().flatten().filter(|o| o.card == card).count() > 1 {
+        let seen = h.cpu != 0;
+        // JustCity: of the heaps in the PC's memory one that is free whole stays ([`spare_heaps`]).
+        let spare_stays = !card
+            && spare_heaps()
+            && !pool.iter().enumerate().any(|(i, o)| {
+                i != place && o.as_ref().is_some_and(|o| !o.card && (o.cpu != 0) == seen && o.free_tiles() == HEAP_TILES)
+            });
+        let Some(h) = pool[place].as_ref() else {
+            continue;
+        };
+        if !spare_stays && h.free_tiles() == HEAP_TILES && pool.iter().flatten().filter(|o| o.card == card).count() > 1 {
             pool[place] = None;
             STATS[if card { 4 } else { 5 }].fetch_sub(HEAP_BYTES, Ordering::Relaxed);
         }

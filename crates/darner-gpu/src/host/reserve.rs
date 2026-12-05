@@ -61,7 +61,8 @@ const LANES: [(Kind, u64, u64); 5] = [
     (Kind::Scratch, SCRATCH_CHUNK, 32 << 20),
     (Kind::Shared, SCRATCH_FIRST, 4 << 20),
     (Kind::Shared, SCRATCH_CHUNK, 32 << 20),
-    (Kind::Card, crate::ahead::SIZE, 4 << 20),
+    // JustCity: 16 MiB (4 before): a second's asking past 64 buffers found none ready.
+    (Kind::Card, crate::ahead::SIZE, 16 << 20),
 ];
 
 /// Things of one size made ahead, and how many the lists asked for lately.

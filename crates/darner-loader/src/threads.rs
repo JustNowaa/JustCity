@@ -64,7 +64,7 @@ pub(crate) fn attached(base: usize) {
 /// The base of the title image `address` lies in, if it lies in one: the
 /// sampling profiler's title threads, and its title frames, which have no
 /// symbols.
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(any(test, feature = "diagnostics", feature = "sampler"))]
 pub(crate) fn title_image_at(address: usize) -> Option<usize> {
     images()
         .iter()
@@ -103,7 +103,7 @@ extern "C" fn detach_all() {
     }
     // The sampling profiler writes its last files while its thread still
     // runs: the threads are ended below.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "sampler"))]
     crate::sampler::finish();
     let attached: Vec<_> = images()
         .iter_mut()

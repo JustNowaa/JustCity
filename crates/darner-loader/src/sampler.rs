@@ -356,6 +356,9 @@ struct Sampled {
     name: String,
     group: String,
     counts: Counts,
+    /// Its samples of the rounds taken while the frame under way was a long one
+    /// (`Sampler::late`): they are in `counts` as well.
+    late: Counts,
     /// Processor time, 100 ns: when first seen, and last seen.
     cpu_first: u64,
     cpu_last: u64,
@@ -563,11 +566,18 @@ struct Sampler {
     rounds: u64,
     /// Time spent taking samples (suspend to unwound).
     cost: Duration,
+    /// Whether the frame under way has lasted much longer than frames lately do (the
+    /// host's clock): those rounds are counted apart too, and written as
+    /// `profile-<group>-late.folded` and `profile-top-late.txt`.
+    late: fn() -> bool,
+    late_rounds: u64,
 }
 
 impl Sampler {
-    fn new(asked: Asked, dir: PathBuf) -> Sampler {
+    fn new(asked: Asked, dir: PathBuf, late: fn() -> bool) -> Sampler {
         Sampler {
+            late,
+            late_rounds: 0,
             asked,
             dir,
             targets: HashMap::new(),
@@ -620,7 +630,7 @@ impl Sampler {
             };
             let shown = if name.is_empty() { format!("thread-{id}") } else { name.clone() };
             let now = cpu(handle);
-            self.threads.push(Sampled { id, name: shown, group, counts: Counts::default(), cpu_first: now, cpu_last: now });
+            self.threads.push(Sampled { id, name: shown, group, counts: Counts::default(), late: Counts::default(), cpu_first: now, cpu_last: now });
             if let Some(old) = self.targets.insert(id, Target { handle, name, slot: self.threads.len() - 1 }) {
                 // SAFETY: opened by this function.
                 unsafe { CloseHandle(old.handle) };
@@ -631,19 +641,34 @@ impl Sampler {
     /// One sample of every target.
     fn round(&mut self) {
         let began = Instant::now();
+        let late = (self.late)();
         for t in self.targets.values() {
             if sample(t.handle, &mut self.buffers) {
                 self.threads[t.slot].counts.add(&self.buffers.frames);
+                if late {
+                    self.threads[t.slot].late.add(&self.buffers.frames);
+                }
             }
         }
         self.cost += began.elapsed();
         self.rounds += 1;
+        self.late_rounds += u64::from(late);
     }
 
-    /// Names every stack and writes the files.
+    /// Names every stack and writes the files: of all rounds, then of the long frames'.
     fn write(&mut self) -> std::io::Result<()> {
+        self.write_of(false)?;
+        self.write_of(true)
+    }
+
+    /// The files of all rounds, or (`late`) of the rounds taken in long frames.
+    fn write_of(&mut self, late: bool) -> std::io::Result<()> {
+        fn counts(t: &Sampled, late: bool) -> &Counts {
+            if late { &t.late } else { &t.counts }
+        }
+        let tail = if late { "-late" } else { "" };
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (i, t) in self.threads.iter().enumerate().filter(|(_, t)| t.counts.samples > 0) {
+        for (i, t) in self.threads.iter().enumerate().filter(|(_, t)| counts(t, late).samples > 0) {
             groups.entry(t.group.clone()).or_default().push(i);
         }
         let seconds = self.started.elapsed().as_secs_f64();
@@ -651,7 +676,7 @@ impl Sampler {
             "Darner sampling profile (DARNER_PROFILE=1): {:.1} s, asked {} Hz, {} rounds ({:.0} a second)\n\
              sampling cost: {:.1} us a round on the sampler's own thread ({:.1}% of one core); \
              threads held suspended {:.2} us a sample on average\n\
-             stacks are innermost first, to {DEPTH} frames; a waiting thread is counted like a running one\n\n",
+             stacks are innermost first, to {DEPTH} frames; a waiting thread is counted like a running one\n{}\n",
             seconds,
             self.asked.hz,
             self.rounds,
@@ -659,17 +684,26 @@ impl Sampler {
             self.cost.as_secs_f64() * 1e6 / self.rounds.max(1) as f64,
             self.cost.as_secs_f64() * 100.0 / seconds.max(1e-9),
             self.buffers.held.as_secs_f64() * 1e6 / self.threads.iter().map(|t| t.counts.samples).sum::<u64>().max(1) as f64,
+            if late {
+                format!(
+                    "ONLY the {} rounds ({:.1}% of all) taken while the frame under way had lasted over 1.6 times the usual frame: what runs in the long frames\n",
+                    self.late_rounds,
+                    self.late_rounds as f64 * 100.0 / self.rounds.max(1) as f64
+                )
+            } else {
+                String::new()
+            },
         );
         for (group, members) in &groups {
             let mut named_stacks: Vec<(usize, Vec<Name>, u64)> = Vec::new();
             for &i in members {
-                for (stack, &n) in &self.threads[i].counts.stacks {
+                for (stack, &n) in &counts(&self.threads[i], late).stacks {
                     let names = named(stack, &mut |a| self.names.of(a));
                     named_stacks.push((i, names, n));
                 }
             }
             let folded = fold(named_stacks.iter().map(|(i, names, n)| (self.threads[*i].name.as_str(), names.as_slice(), *n)));
-            let mut out = std::io::BufWriter::new(std::fs::File::create(self.dir.join(format!("profile-{}.folded", file_safe(group))))?);
+            let mut out = std::io::BufWriter::new(std::fs::File::create(self.dir.join(format!("profile-{}{tail}.folded", file_safe(group))))?);
             for line in folded {
                 writeln!(out, "{line}")?;
             }
@@ -679,12 +713,12 @@ impl Sampler {
                 .iter()
                 .map(|&i| {
                     let t = &self.threads[i];
-                    (format!("{} ({})", t.name, t.id), t.counts.samples, (t.cpu_last - t.cpu_first) / 10_000)
+                    (format!("{} ({})", t.name, t.id), counts(t, late).samples, (t.cpu_last - t.cpu_first) / 10_000)
                 })
                 .collect();
             report.push_str(&top_text(group, &threads, &top));
         }
-        std::fs::write(self.dir.join("profile-top.txt"), report)
+        std::fs::write(self.dir.join(format!("profile-top{tail}.txt")), report)
     }
 
     fn run(mut self) {
@@ -814,7 +848,7 @@ extern "C" fn finish_at_exit() {
 
 /// `DARNER_PROFILE=1`: starts the sampler, its files going to the directory
 /// `dir` gives (asked only then; the log's).
-pub fn sample_on_request(dir: impl FnOnce() -> Option<PathBuf>) {
+pub fn sample_on_request(dir: impl FnOnce() -> Option<PathBuf>, late: fn() -> bool) {
     if !std::env::var_os("DARNER_PROFILE").is_some_and(|v| v == "1") {
         return;
     }
@@ -835,7 +869,7 @@ pub fn sample_on_request(dir: impl FnOnce() -> Option<PathBuf>) {
     }
     tracing::info!(hz = asked.hz, threads = ?asked.prefixes, title = asked.title, dir = %dir.display(), "sampling profiler on");
     // (Made on its thread: its handles stay there.)
-    if let Err(e) = std::thread::Builder::new().name("darner-sampler".to_owned()).spawn(move || Sampler::new(asked, dir).run()) {
+    if let Err(e) = std::thread::Builder::new().name("darner-sampler".to_owned()).spawn(move || Sampler::new(asked, dir, late).run()) {
         RUNNING.store(false, Ordering::SeqCst);
         tracing::warn!(error = %e, "DARNER_PROFILE=1: no sampler thread");
         return;
@@ -1015,7 +1049,7 @@ mod tests {
             busy.join().unwrap();
             return;
         }
-        let mut sampler = Sampler::new(asked(Some("1000"), Some("darner-busy")), PathBuf::new());
+        let mut sampler = Sampler::new(asked(Some("1000"), Some("darner-busy")), PathBuf::new(), || false);
         sampler.names.symbols = Some(Some(symbols));
         sampler.list();
         // As the sampler's own thread is (the harness gives each test a

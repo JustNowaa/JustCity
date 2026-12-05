@@ -504,6 +504,11 @@ pub(crate) struct Play {
 /// What a preload is, said before it begins.
 /// Play mode's default switches, `NAME=VALUE` a line ([`SETTINGS`]): `darner play-defaults`, read
 /// by `scripts\play-nvidia.ps1` so that its starts and `darner play`'s cannot drift apart (#205).
+/// Play mode's own value of a switch ([`SETTINGS`]), for the launcher's rows nothing was saved for.
+pub(crate) fn default_of(name: &str) -> Option<&'static str> {
+    SETTINGS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+}
+
 pub(crate) fn print_defaults() {
     for (name, value) in SETTINGS {
         println!("{name}={value}");
@@ -784,6 +789,16 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
 }
 
+/// JustCity, for the launcher's window: whether AMD's files are on this PC: those FSR 3 frame
+/// generation loads, and with them the PC upscaler that FSR 4 also needs.
+pub(crate) fn fsr_files() -> (bool, bool) {
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    match fidelityfx_dir(&here) {
+        Some(dir) => (true, dir.join("amd_fidelityfx_upscaler_dx12.dll").is_file()),
+        None => (false, false),
+    }
+}
+
 /// F1's ULTRA PERFORMANCE row: on, a start takes the cheapest picture and passes
 /// whatever the other rows say, so that weak PCs can play at all (it looks a lot worse).
 const ULTRA: &str = "DARNER_MENU_ULTRA";
@@ -1032,12 +1047,12 @@ const BASE_MENU: &[(&str, &str)] = &[
     ("DARNER_TEXTURE_QUALITY", "medium"),
     ("DARNER_MENU_PRESET", "custom"),
     ("DARNER_MENU_FG_TYPE", "auto"),
-    ("DARNER_MENU_FRAMEGEN", "2"),
+    ("DARNER_MENU_FRAMEGEN", "0"),
     ("DARNER_MENU_FPS", "1000"),
     ("DARNER_SHARPEN", "0.5"),
     ("DARNER_SHADOW_LIFT", "0.03"),
     ("DARNER_PROBE_NEUTRAL", "0.3"),
-    ("DARNER_INPLACE_VIEW", "1"),
+    ("DARNER_INPLACE_VIEW", ""),
     ("DARNER_MNK", "1"),
     ("DARNER_MOUSE_CAPTURE", "1"),
     ("DARNER_AMBIENT", ""),
@@ -1113,8 +1128,10 @@ fn prepared_from(mark: Option<&str>, library: u64, book: bool) -> (Prepared, boo
         return (Prepared::Yes, false);
     }
     match mark {
-        // Compiled before the title's pipelines were known, and now they are: there is more to do.
-        Some(m) => (Prepared::Partly, book && m.contains("book=0")),
+        // Not every pipeline the title is known to make is compiled (the quick compile, or one
+        // from before the title's pipelines were known): with the book there, playing waits
+        // for the full compile (JustCity: the game is not entered with pipelines left to make).
+        Some(_) => (Prepared::Partly, book),
         None => (Prepared::No, true),
     }
 }
@@ -1307,6 +1324,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert(k.clone(), v.clone());
         }
     }
+    // The scene size of the player's own (`DARNER_DLSS_SCALE`, the launcher's row) is DLSS's
+    // to upscale: without DLSS the title's own FidelityFX would be given a size it does not
+    // take (it stopped the title at 540 lines), and DLAA's scene is the picture's size.
+    if !dlss_on || dlss == "dlaa" {
+        s.remove("DARNER_DLSS_SCALE");
+    }
     // One row for both kinds of ray tracing; `--set` below still sets either.
     if let Some(rt) = saved(RT).filter(|r| ["off", "software", "hardware"].contains(r)) {
         s.remove("DARNER_BVH_BUILDER");
@@ -1362,7 +1385,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("DARNER_MENU_FPS", &fps.to_string());
     if !dlss_on {
         let mut off = Vec::new();
-        if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+        // (not with FSR 4 chosen: it upscales with AMD's PC upscaler and needs no DLSS)
+        if fg_type != "dlss" && !pc_fsr && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
         }
         if series_s && s_res != "720" {
@@ -1712,8 +1736,15 @@ pub(crate) fn load_mods() {
         .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
         .collect();
     dlls.sort();
+    // JustCity, the launcher's Vice mod row (`DARNER_VICE_MOD=0`): ViceHook is left out, and
+    // with it the plugins it loads (ViceMenu, NowaTune). The files stay where they are.
+    let no_vice = std::env::var("DARNER_VICE_MOD").is_ok_and(|v| v.trim() == "0");
     for dll in dlls {
         let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if no_vice && name.to_ascii_lowercase().starts_with("vice") {
+            println!("Mod {name} not loaded: the Vice mod is turned off in the launcher.");
+            continue;
+        }
         match darner_hle::streamline::load_mod(&format!("mod {name} (darner\\mods)"), &dll) {
             Ok(()) => println!("Mod {name} loaded ({}).", dll.display()),
             Err(code) => println!("Mod {name} did not load (Windows error {code}): running without it."),

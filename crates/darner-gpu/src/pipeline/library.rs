@@ -1023,6 +1023,9 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    // JustCity: the library has it not, so the driver compiles it now: its draws stop waiting
+    // (`super::make::compile_begins`).
+    super::make::compile_begins();
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let Some(_permit) = crate::compilemem::begin(name) else {

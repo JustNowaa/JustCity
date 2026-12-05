@@ -5,6 +5,22 @@
 
 use super::abi;
 
+/// JustCity, `DARNER_DLSS_SCALE=<percent>` (the launcher's "scene size" row): the scene's
+/// size as a share of the picture's, any from 33 to 66, in place of the DLSS mode's own
+/// ratio. The title is patched to it as it is to a mode's ([`Mode::scale`]); DLSS takes a
+/// scene of any size its mode holds (`pick_mode`). No larger than the title's own 2/3: its
+/// memory has no room for a larger scene ([`Mode::for_scene`]). Not set, or not a number in
+/// that range: the mode's own.
+pub fn custom_scale() -> Option<f32> {
+    static SCALE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| custom_scale_of(std::env::var("DARNER_DLSS_SCALE").ok().as_deref()))
+}
+
+fn custom_scale_of(text: Option<&str>) -> Option<f32> {
+    let percent: f32 = text?.trim().parse().ok()?;
+    (33.0..=66.0).contains(&percent).then_some(percent / 100.0)
+}
+
 /// `DARNER_DLSS_MODE`: the render scale asked for (the title's renderer is
 /// patched to it, see the app's `native_1440p::prepare_upscaler`), named as
 /// DLSS names its modes.
@@ -39,8 +55,17 @@ impl Mode {
         }
     }
 
-    /// The render size over the output size (DLSS's ratios).
+    /// The render size over the output size (DLSS's ratios), or the one the player chose
+    /// in its place ([`custom_scale`]; not for DLAA, whose scene is the output's size).
     pub fn scale(self) -> f32 {
+        if let Some(custom) = custom_scale().filter(|_| self != Mode::Dlaa) {
+            return custom;
+        }
+        self.own_scale()
+    }
+
+    /// The mode's own ratio.
+    pub fn own_scale(self) -> f32 {
         match self {
             Mode::Dlaa => 1.0,
             Mode::Quality => 2.0 / 3.0,

@@ -215,6 +215,58 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
+/// JustCity: whether the frame under way has lasted longer than frames lately do, for the
+/// sampling profiler's count of what runs in long frames (`darner-loader`, `sampler.rs`:
+/// `profile-<group>-late.folded`). The momentary freezes players report are single frames of
+/// 1.6 times the usual and more; the profile of all frames says where the usual frame goes,
+/// not where those go.
+pub(crate) mod late {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    /// When the frame under way began, microseconds since the first; 0: none yet.
+    static BEGAN_US: AtomicU64 = AtomicU64::new(0);
+    /// The median of the last [`RECENT`] frames' lengths, microseconds; 0: not known yet.
+    static USUAL_US: AtomicU64 = AtomicU64::new(0);
+    const RECENT: usize = 31;
+    static GAPS: Mutex<([u32; RECENT], usize)> = Mutex::new(([0; RECENT], 0));
+
+    fn now_us() -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+    }
+
+    /// A frame begins (the title's frame wait ended).
+    pub(crate) fn begun() {
+        let now = now_us();
+        let last = BEGAN_US.swap(now, Ordering::Relaxed);
+        if last == 0 {
+            return;
+        }
+        let mut gaps = GAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = gaps.1 % RECENT;
+        gaps.0[at] = (now - last).min(u64::from(u32::MAX)) as u32;
+        gaps.1 += 1;
+        if gaps.1 >= RECENT {
+            let mut sorted = gaps.0;
+            sorted.sort_unstable();
+            USUAL_US.store(u64::from(sorted[RECENT / 2]), Ordering::Relaxed);
+        }
+    }
+
+    /// The frame under way has lasted over 1.6 times the usual frame, and 8 ms more than it.
+    pub(crate) fn now() -> bool {
+        let (began, usual) = (BEGAN_US.load(Ordering::Relaxed), USUAL_US.load(Ordering::Relaxed));
+        if began == 0 || usual == 0 {
+            return false;
+        }
+        let lasted = now_us().saturating_sub(began);
+        lasted > usual * 8 / 5 && lasted > usual + 8000
+    }
+}
+
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
@@ -311,6 +363,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        late::begun();
         pace::begun();
         #[cfg(windows)]
         crate::chain::origin(crate::queue::presented());

@@ -172,6 +172,21 @@ pub(crate) fn estimate<'a>(pc: &Pc, saved: impl Fn(&str) -> &'a str) -> Estimate
                 _ => 1.0,
             }
     };
+    // A scene size of the player's own (`DARNER_DLSS_SCALE`, a share of the picture) in
+    // place of the DLSS mode's.
+    let custom = saved("DARNER_DLSS_SCALE").parse::<f64>().ok().filter(|p| (33.0..=66.0).contains(p) && dlss != "off" && dlss != "dlaa");
+    let pixels = match custom {
+        Some(percent) if series_s => (1080.0 * percent / 100.0 / 720.0).powi(2),
+        Some(percent) => {
+            let output = match saved("DARNER_MENU_RES") {
+                "4k" => 9.0,
+                "1440" => 4.0,
+                _ => 2.25,
+            };
+            output * (percent / 100.0).powi(2)
+        }
+        None => pixels,
+    };
     let framegen = saved("DARNER_MENU_FRAMEGEN").parse::<u32>().ok().filter(|n| (2..=6).contains(n));
     // AMD's FSR 3 doubles only.
     let framegen = framegen.map(|n| if saved("DARNER_MENU_FG_TYPE") == "fsr" { 2 } else { n });

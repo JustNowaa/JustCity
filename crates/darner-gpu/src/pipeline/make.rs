@@ -85,6 +85,8 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// JustCity: the library did not have it and the driver compiles it ([`compile_begins`]).
+    compiling: AtomicBool,
     /// What this pipeline was waited for so far, in milliseconds
     /// ([`wait_once`]): its draws stop waiting once its once-cap is spent.
     /// Approximate under races (two threads may wait on it at once, each
@@ -391,6 +393,7 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            compiling: AtomicBool::new(false),
             waited_ms: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -418,9 +421,24 @@ impl Pending {
         (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
     }
 
+    /// JustCity: its draws are dropped, not waited for, while the driver compiles it
+    /// ([`compile_drop`]): a draw of the scene (not a pass over the screen, a skinned mesh, a
+    /// producer of the scene's inputs or a compute program) whose pipeline the library lacked.
+    fn dropped_while_compiled(&self) -> bool {
+        self.compiling.load(Ordering::Relaxed)
+            && self.made.get().is_none()
+            && self.graphics.is_some()
+            && !self.screen
+            && !self.character
+            && !self.scene_input
+            && compile_drop()
+    }
+
     fn make(&self) {
         self.make_with(|driver_oom| {
             let began = Instant::now();
+            MAKING_HERE.with(|m| m.set(std::ptr::from_ref(self)));
+            let _over = MakingOver;
             let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
@@ -573,6 +591,55 @@ pub(crate) fn hashes(p: &Pending) -> String {
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+thread_local! {
+    /// JustCity: the pipeline this worker thread is building now ([`Pending::make`]); null: none.
+    static MAKING_HERE: std::cell::Cell<*const Pending> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Clears [`MAKING_HERE`] when the build is over.
+struct MakingOver;
+
+impl Drop for MakingOver {
+    fn drop(&mut self) {
+        MAKING_HERE.with(|m| m.set(std::ptr::null()));
+    }
+}
+
+/// JustCity, `DARNER_COMPILE_DROP` (on; `0`: waited for, as before): a draw of the scene whose
+/// pipeline the library does not have is dropped until the driver has compiled it, instead of
+/// the frame waiting for the compile ([`wait_all`]: up to 10 s a frame). A pipeline the
+/// library has loads in milliseconds and is still waited for, so nothing known goes missing.
+/// On an RTX 4050 Laptop with every known pipeline prepared, each session still met 6 to 54
+/// pipelines never seen before (new places, new states) and each stopped the picture for its
+/// compile: 0.5 to 4.7 s a time, the longest frames of every session's log. Dropped, the
+/// object it draws is missing for that time, once: the library has it from then on.
+fn compile_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_COMPILE_DROP").is_none_or(|v| v != "0"))
+}
+
+/// Pipelines whose draws were dropped while the driver compiled them ([`compile_drop`]).
+static COMPILE_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The library did not load the pipeline this thread builds: the driver compiles it now
+/// (`super::library::pipeline`). Draws waiting for it are woken to go on without it.
+pub(super) fn compile_begins() {
+    let p = MAKING_HERE.with(std::cell::Cell::get);
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: set by `Pending::make` on this thread for the time of the build, which borrows
+    // the pipeline; cleared when it ends (`MakingOver`).
+    let p = unsafe { &*p };
+    p.compiling.store(true, Ordering::Relaxed);
+    if p.dropped_while_compiled() {
+        let n = COMPILE_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(n, key = %p.key, "a pipeline the library lacks is compiled now: its draws are dropped until it is made, not waited for (DARNER_COMPILE_DROP=0: waited for)");
+        let _held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+        DONE.1.notify_all();
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -1249,6 +1316,7 @@ fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
     // only a future demand can queue another attempt.
     while p.made.get().is_none()
         && !p.retry_waits()
+        && !p.dropped_while_compiled()
         && !(p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
     {
         let rest = budget.saturating_sub(started.elapsed());
@@ -1396,7 +1464,7 @@ fn keep_up_most_from(asked: Option<&str>) -> usize {
 /// keeps every core busy, the compile takes longer and the frames go without
 /// it longer. At most [`keep_up_most`] workers at once.
 fn keep_up(p: &Pending) -> bool {
-    keep_up_with(p, has_fallback(p), &KEPT_UP, keep_up_most())
+    keep_up_with(p, has_fallback(p) || p.dropped_while_compiled(), &KEPT_UP, keep_up_most())
 }
 
 fn keep_up_with(p: &Pending, fallback: bool, kept: &AtomicUsize, most: usize) -> bool {
@@ -1446,6 +1514,9 @@ fn wait(p: &Pending, frame: u64) {
 fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
+        return;
+    }
+    if p.dropped_while_compiled() {
         return;
     }
     let budget = if screen { screen_budget() } else { wait_budget() };

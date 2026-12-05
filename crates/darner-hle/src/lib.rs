@@ -37,6 +37,7 @@ pub use darner_gpu::frame::decline_coupled_interval;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use darner_gpu::frame_phase;
 pub use darner_gpu::frames_begun;
+pub use darner_gpu::frame_late;
 #[cfg(windows)]
 pub use darner_gpu::cpu_mirror_files;
 
@@ -61,6 +62,8 @@ pub use darner_gpu::save_share;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use darner_gpu::start_notice;
+/// JustCity: the F1 menu's rows, for the launcher's window.
+pub use darner_gpu::{LauncherRow, launcher_pages, launcher_preset, launcher_rows, launcher_text};
 #[cfg(windows)]
 pub use darner_gpu::reserve_upload_space;
 /// The build's graphics heap for `DARNER_HEAP_TWIN` (experimental, off by

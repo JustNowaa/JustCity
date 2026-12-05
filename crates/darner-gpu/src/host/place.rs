@@ -877,12 +877,55 @@ pub(super) fn placed_back(done: Vec<(ID3D12Resource, u64)>) {
     if done.is_empty() {
         return;
     }
-    let (free, held): (Vec<_>, Vec<_>) = done.into_iter().partition(|(b, _)| references(b) == 1);
+    let (mut free, held): (Vec<_>, Vec<_>) = done.into_iter().partition(|(b, _)| references(b) == 1);
+    let mut gone = 0;
+    if placed_wait() {
+        // JustCity: the ones a slot still shows wait here, ours too, until the slot is written
+        // again; then they go to the pool as the others do. Looked at once in 8 ms at most.
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.0.extend(held);
+        let now = now_ms();
+        if now.saturating_sub(waiting.1) >= 8 {
+            waiting.1 = now;
+            let all = std::mem::take(&mut waiting.0);
+            for item in all {
+                if references(&item.0) == 1 {
+                    free.push(item);
+                } else {
+                    waiting.0.push_back(item);
+                }
+            }
+        }
+        while waiting.0.len() > WAITING_MOST {
+            waiting.0.pop_front();
+            gone += 1;
+        }
+    } else {
+        gone = held.len();
+        drop(held);
+    }
     PLACED_POOL[0].fetch_add(free.len() as u64, Ordering::Relaxed);
-    PLACED_POOL[1].fetch_add(held.len() as u64, Ordering::Relaxed);
+    PLACED_POOL[1].fetch_add(gone as u64, Ordering::Relaxed);
     uav_pool::retire_uavs(free);
-    drop(held);
 }
+
+/// JustCity: whether a placed constants' buffer that a descriptor slot still shows when its list
+/// is reset is kept until the slot lets it go, and reused then (`DARNER_PLACED_WAIT=0`: let go
+/// at once, as before). Let go, each was made anew for the next list: on an RTX 4050 Laptop a
+/// 350 s walk let 21,217 of them go and made 22,585 card buffers of 64 KiB (64 a second, 99.9 s
+/// of the thread that makes them ahead, 334 made by the lists themselves, the longest 52 ms),
+/// with the card's memory at its budget, where every allocation and release takes the system's
+/// memory manager's time from the frame's own calls.
+fn placed_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PLACED_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// The buffers that wait ([`placed_wait`]), the oldest first, and when they were last looked at.
+static WAITING: Mutex<(std::collections::VecDeque<(ID3D12Resource, u64)>, u64)> = Mutex::new((std::collections::VecDeque::new(), 0));
+
+/// The most that wait (32 MiB of 64 KiB buffers): past it the oldest are let go, as before.
+const WAITING_MOST: usize = 512;
 
 #[cfg(test)]
 mod tests {

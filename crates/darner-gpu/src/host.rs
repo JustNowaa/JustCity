@@ -8212,7 +8212,7 @@ mod membench;
 pub(crate) mod gaps;
 mod menu;
 mod menu_tr;
-pub use menu::{settings_pad_capture, settings_pad_key};
+pub use menu::{LauncherRow, launcher_pages, launcher_preset, launcher_rows, launcher_text, settings_pad_capture, settings_pad_key};
 mod pace;
 mod panel;
 mod overlay;

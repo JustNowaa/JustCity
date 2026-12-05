@@ -34,6 +34,9 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scheduled stack dumps and the like).
 diagnostics = []
+# The sampling profiler (`DARNER_PROFILE=1`, `src/sampler.rs`) in a build without the rest of
+# diagnostics: the app's `ab` builds have it, so a profile is of the build players run.
+sampler = []
 
 [lints]
 workspace = true

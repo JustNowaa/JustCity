@@ -88,6 +88,7 @@ pub mod heap_hooks;
 mod host;
 #[cfg(windows)]
 pub use host::{settings_pad_capture, settings_pad_key};
+pub use host::{LauncherRow, launcher_pages, launcher_preset, launcher_rows, launcher_text};
 /// Controller access to the in-process settings menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPadMode {
@@ -402,6 +403,12 @@ pub fn off_the_frames_cores() -> usize {
     {
         std::thread::available_parallelism().map_or(4, |n| n.get())
     }
+}
+
+/// JustCity: the frame under way has lasted much longer than frames lately do
+/// (`frame::late`), for the sampling profiler's count of long frames.
+pub fn frame_late() -> bool {
+    frame::late::now()
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.

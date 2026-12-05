@@ -252,10 +252,17 @@ pub(crate) mod window {
         RECT { left: scaled(at[0]), top: scaled(at[1]), right: scaled(at[2]), bottom: scaled(at[3]) }
     }
 
+    /// `DARNER_PRELOAD_PLAY_NOW=1`: the window has its "play now" button, as before.
+    fn play_now() -> bool {
+        std::env::var("DARNER_PRELOAD_PLAY_NOW").is_ok_and(|v| v.trim() == "1")
+    }
+
     /// The button at a point of the client area (pixels): 1 play now, 2 quit, 0 neither.
     fn button_at(x: i32, y: i32) -> u8 {
         let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        if inside(rect(PLAY)) {
+        // JustCity: no "play now" (the game is not entered with pipelines left to make):
+        // `DARNER_PRELOAD_PLAY_NOW=1` brings the button back.
+        if play_now() && inside(rect(PLAY)) {
             1
         } else if inside(rect(QUIT)) {
             2
@@ -312,10 +319,14 @@ pub(crate) mod window {
             }
             text(dc, &count, [MARGIN, 114, right, 136], 15, 400, WHITE, DT_LEFT);
             text(dc, "Bir kere yapılır, oyun oynarken bunları yapmak için durmasın diye.", [MARGIN, 150, right, 170], 13, 400, DIM, DT_LEFT);
-            text(dc, "Şimdi oyna: yapılanlar kalır, kalanlar oyunda gerektikçe yapılır.", [MARGIN, 170, right, 190], 13, 400, DIM, DT_LEFT);
-            let play = rect(PLAY);
-            fill(dc, &play, if hover == 1 { GREEN_HOT } else { GREEN });
-            text(dc, "Şimdi oyna", PLAY, 15, 600, INK, DT_CENTER | DT_VCENTER);
+            if play_now() {
+                text(dc, "Şimdi oyna: yapılanlar kalır, kalanlar oyunda gerektikçe yapılır.", [MARGIN, 170, right, 190], 13, 400, DIM, DT_LEFT);
+                let play = rect(PLAY);
+                fill(dc, &play, if hover == 1 { GREEN_HOT } else { GREEN });
+                text(dc, "Şimdi oyna", PLAY, 15, 600, INK, DT_CENTER | DT_VCENTER);
+            } else {
+                text(dc, "Bitince oyun kendiliğinden açılır. Kapatırsan yapılanlar kalır, sonra kaldığı yerden sürer.", [MARGIN, 170, right, 190], 13, 400, DIM, DT_LEFT);
+            }
             let quit = rect(QUIT);
             if hover == 2 {
                 fill(dc, &quit, TRACK);
@@ -374,7 +385,7 @@ pub(crate) mod window {
                     }
                     return 0;
                 }
-                WM_KEYDOWN if wparam == VK_RETURN => {
+                WM_KEYDOWN if wparam == VK_RETURN && play_now() => {
                     CHOICE.store(1, Ordering::Relaxed);
                     DestroyWindow(hwnd);
                     return 0;

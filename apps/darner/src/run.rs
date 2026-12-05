@@ -406,7 +406,12 @@ pub fn run(
     // existing startup scale patch only when the host upscaler passed preflight.
     let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
     let (upscaler, changed) = upscaler_mode(
-        available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
+        // (`pc_fsr`, not `pc_mode`: on Series S too. With `pc_mode` alone a Series S start with
+        // FSR 4 chosen left the title's FidelityFX path out, the title's patches turned its
+        // upscaler off, no PC upscaler was made and frame generation never had a frame to
+        // work from: "0 presents with it on" for the whole run, an RX 9070 XT, 2026-12-05.
+        // Series S then takes the arm below that keeps its 1280x720 scene.)
+        available.dlss || available.framegen || available.fsr_framegen || pc_fsr || fsr_path,
         // The PC upscaler takes the title's upscalings as DLSS does, so the
         // Series X "no DLSS" refusal is not for it. Passing `available.dlss`
         // alone, as the combine did, left the title's FidelityFX path out
@@ -839,6 +844,19 @@ pub fn run(
     unsafe { darner_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // JustCity: the sampling profiler in the `ab` builds too (`DARNER_PROFILE=1`), so that what
+    // runs in the long frames is counted in the build players run.
+    #[cfg(all(windows, feature = "ab", not(feature = "diagnostics")))]
+    darner_loader::sample_on_request(
+        || {
+            let beside_log = std::env::var_os("DARNER_LOG_FILE")
+                .filter(|p| !p.is_empty())
+                .and_then(|p| Some(std::path::PathBuf::from(p).parent()?.to_path_buf()))
+                .filter(|dir| !dir.as_os_str().is_empty());
+            beside_log.or_else(|| cfg.cache_subdir("logs").ok())
+        },
+        darner_hle::frame_late,
+    );
     // In every build, so a release run can be timed on the game clock.
     timers(image.base(), image.info().size_of_image as usize);
     // The capture is diagnostics only: a run set up for it on a plain build
@@ -951,13 +969,16 @@ fn diagnostics(image: &darner_loader::LoadedImage, cfg: &darner_core::Config) {
     darner_loader::profile_on_schedule(darner_hle::frame_phase);
     // `DARNER_PROFILE=1`: the sampling profiler, its files beside the log
     // (`darner play` names one), else in `<cache>/logs`.
-    darner_loader::sample_on_request(|| {
-        let beside_log = std::env::var_os("DARNER_LOG_FILE")
-            .filter(|p| !p.is_empty())
-            .and_then(|p| Some(std::path::PathBuf::from(p).parent()?.to_path_buf()))
-            .filter(|dir| !dir.as_os_str().is_empty());
-        beside_log.or_else(|| cfg.cache_subdir("logs").ok())
-    });
+    darner_loader::sample_on_request(
+        || {
+            let beside_log = std::env::var_os("DARNER_LOG_FILE")
+                .filter(|p| !p.is_empty())
+                .and_then(|p| Some(std::path::PathBuf::from(p).parent()?.to_path_buf()))
+                .filter(|dir| !dir.as_os_str().is_empty());
+            beside_log.or_else(|| cfg.cache_subdir("logs").ok())
+        },
+        darner_hle::frame_late,
+    );
     darner_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);

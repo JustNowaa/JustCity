@@ -398,6 +398,49 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "DARNER_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
 ];
+/// JustCity: a row of the F1 menu as the launcher's window shows it (every setting of the
+/// menu can be changed there before the game starts): its page, the variable saved, its
+/// name, its values (saved, shown) and the three lines that say what it does. In English,
+/// as the menu's code has them; [`launcher_text`] gives the Turkish.
+pub struct LauncherRow {
+    pub page: &'static str,
+    pub var: &'static str,
+    pub label: &'static str,
+    pub values: &'static [(&'static str, &'static str)],
+    pub about: [&'static str; 3],
+}
+
+/// The menu's pages (saved name, shown name), without the tools: those act on a running game.
+pub fn launcher_pages() -> Vec<(&'static str, &'static str)> {
+    let pages = ITEMS.iter().find(|i| i.var == PAGE).map_or(&[][..], |i| i.values);
+    pages.iter().copied().filter(|(page, _)| *page != "tools").collect()
+}
+
+/// Every setting of the menu, in its order: not the page row, nor the rows that only open
+/// something in a running game.
+pub fn launcher_rows() -> Vec<LauncherRow> {
+    ITEMS
+        .iter()
+        .filter(|i| ![PAGE, BINDS].contains(&i.var))
+        .map(|i| LauncherRow {
+            page: if i.var == PRESET { "picture" } else { page_of(i.var) },
+            var: i.var,
+            label: i.label,
+            values: i.values(),
+            about: about_item(i.var),
+        })
+        .collect()
+}
+
+/// What a preset sets (`PRESETS`): the rows and their values; empty for `custom`.
+pub fn launcher_preset(name: &str) -> &'static [(&'static str, &'static str)] {
+    PRESETS.iter().find(|(n, _)| *n == name).map_or(&[][..], |(_, rows)| *rows)
+}
+
+/// `text` of the menu in Turkish, where its table has it.
+pub fn launcher_text(text: &str) -> Option<&'static str> {
+    super::menu_tr::TABLE.iter().find(|(english, _)| *english == text).map(|(_, turkish)| *turkish)
+}
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
 /// (`every_line_says_what_it_does`).

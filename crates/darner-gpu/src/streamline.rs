@@ -271,6 +271,7 @@ struct Functions {
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
@@ -713,6 +714,9 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     }
     if framegen_asked {
         features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+    } else if reflex_asked() != 0 {
+        // JustCity, `DARNER_REFLEX` without frame generation: Reflex and its markers alone.
+        features.extend([abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
     }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
@@ -1296,6 +1300,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
         let have = functions.dlssg_set_options.is_some()
@@ -1306,7 +1311,8 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             // Only while frame generation is on: ready but off, Reflex's
             // pacing put our submitting thread to sleep in the present
             // (about a sixth of its time), with the card idle behind it.
-            if framegen_times() != 0 {
+            // (`DARNER_REFLEX`: the player asked for it without frame generation too.)
+            if framegen_times() != 0 || reflex_asked() != 0 {
                 set_reflex(&functions, true);
                 calls().reflex_on = true;
             }
@@ -1316,9 +1322,31 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         if !(have && queue.is_some()) {
             tracing::warn!("DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
         }
+    } else if reflex_asked() != 0 {
+        // JustCity, `DARNER_REFLEX` without frame generation (`reflex_alone_begins`).
+        functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
+        log_version(sl, abi::FEATURE_REFLEX, "Reflex");
+        if functions.reflex_set_options.is_none() || functions.pcl_set_marker.is_none() || functions.reflex_sleep.is_none() {
+            tracing::warn!("NVIDIA Reflex stays off (DARNER_REFLEX): Streamline did not give its functions");
+        }
     }
     let _ = FUNCTIONS.set(functions);
     queue
+}
+
+/// JustCity, `DARNER_REFLEX` (the launcher's NVIDIA Reflex row): 1, Reflex low latency stays on
+/// without frame generation too and the frame's start is given to the driver to place
+/// (`slReflexSleep`, [`present_ends`]); 2, with boost. 0: only as frame generation needs it.
+/// It runs where Streamline's Reflex is loaded: with DLSS frame generation on or ready.
+pub(crate) fn reflex_asked() -> u32 {
+    static ASKED: OnceLock<u32> = OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("DARNER_REFLEX").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// Reflex low latency on (frame generation needs it) or off.
@@ -1326,7 +1354,11 @@ fn set_reflex(functions: &Functions, on: bool) {
     let Some(reflex) = functions.reflex_set_options else { return };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-        mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
+        mode: match (on, reflex_asked()) {
+            (false, _) => abi::REFLEX_OFF,
+            (true, 2) => abi::REFLEX_LOW_LATENCY_WITH_BOOST,
+            (true, _) => abi::REFLEX_LOW_LATENCY,
+        },
         frame_limit_us: 0,
         use_markers_to_optimize: false,
         virtual_key: 0,
@@ -2670,6 +2702,38 @@ pub(crate) struct Planes<'a> {
     pub size: [u32; 2],
 }
 
+/// JustCity, `DARNER_REFLEX` without frame generation: the frame's latency markers up to the
+/// present's start, with Reflex low latency on; [`present_ends`] sets the rest and lets the
+/// driver place the next frame's start (`slReflexSleep`). None when Reflex was not asked for
+/// or its functions are not there.
+fn reflex_alone_begins(frame: u64) -> Option<Presenting> {
+    if reflex_asked() == 0 {
+        return None;
+    }
+    let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
+    let marker = functions.pcl_set_marker?;
+    functions.reflex_sleep?;
+    let frame = frame as u32;
+    let token = frame_token(sl, frame)?;
+    let mut calls = calls();
+    if !calls.reflex_on {
+        set_reflex(functions, true);
+        calls.reflex_on = true;
+    }
+    // SAFETY: markers for a token of ours.
+    unsafe {
+        if calls.simulating != Some(frame) {
+            marker(abi::SIMULATION_START, token);
+        }
+        marker(abi::SIMULATION_END, token);
+        marker(abi::RENDER_SUBMIT_START, token);
+        marker(abi::RENDER_SUBMIT_END, token);
+        marker(abi::PRESENT_START, token);
+    }
+    calls.simulating = None;
+    Some(Presenting { token, frame, snapshot: None })
+}
+
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
@@ -2683,7 +2747,7 @@ pub(crate) struct Presenting {
 /// since the last present, and the present is not a movie plane).
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
-        return None;
+        return reflex_alone_begins(frame);
     }
     // The tagged textures' states are those the submissions before this
     // present left: only the line of submissions orders the two.
@@ -2828,9 +2892,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         }
     }
     let wanted = framegen_wanted();
-    if (wanted != 0) != calls.reflex_on {
-        set_reflex(functions, wanted != 0);
-        calls.reflex_on = wanted != 0;
+    let reflex = wanted != 0 || reflex_asked() != 0;
+    if reflex != calls.reflex_on {
+        set_reflex(functions, reflex);
+        calls.reflex_on = reflex;
     }
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
@@ -3065,18 +3130,36 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let Some(Presenting { token, frame, snapshot }) = presenting else { return };
     snapshot_presented(snapshot.as_deref());
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
-    let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
     let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+        // `DARNER_REFLEX`: the next frame begins when the driver says, so that what the title
+        // reads of the pad and the mouse is as new as it can be when the frame is shown.
+        if reflex_asked() != 0
+            && calls.reflex_on
+            && let Some(sleep) = functions.reflex_sleep
+        {
+            let asked = std::time::Instant::now();
+            // SAFETY: a token of ours for the frame about to begin.
+            let code = unsafe { sleep(next) };
+            static SLEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+            let n = SLEPT[0].fetch_add(1, Relaxed) + 1;
+            let us = SLEPT[1].fetch_add(asked.elapsed().as_micros() as u64, Relaxed) + asked.elapsed().as_micros() as u64;
+            if n == 1 || n.is_multiple_of(3000) {
+                tracing::info!(code, result = abi::result_name(code), frames = n, mean_us = us / n, "Streamline: Reflex placed the frame's start (DARNER_REFLEX)");
+            }
+        }
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
     }
     spent(T_MARKERS, began);
-    if calls.framegen_on {
+    if calls.framegen_on
+        && let Some(get_state) = functions.dlssg_get_state
+    {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let asked = std::time::Instant::now();

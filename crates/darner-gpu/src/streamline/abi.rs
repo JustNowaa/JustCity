@@ -571,6 +571,8 @@ pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const 
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
+/// `slReflexSleep` (sl_reflex.h): the driver holds the frame's start back as far as it helps.
+pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 
 // `sl::Result` codes inspected explicitly (`result_name` lists all 40).
 pub const RESULT_OK: i32 = 0;

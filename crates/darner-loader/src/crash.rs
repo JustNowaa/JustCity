@@ -804,8 +804,8 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 /// profiler (`sampler`) keeps more of a stack than a dump does. (Both are
 /// diagnostics only, so a plain build has no caller; the sampler's tests
 /// build it without the feature too.)
-#[cfg(any(test, feature = "diagnostics"))]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(any(test, feature = "diagnostics", feature = "sampler"))]
+#[cfg_attr(not(any(feature = "diagnostics", feature = "sampler")), allow(dead_code))]
 pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>, max: usize) {
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;

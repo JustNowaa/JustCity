@@ -106,6 +106,14 @@ const TABLE: &[(&str, &str)] = &[
     ("FSR 4 (deneysel)", "FSR 4 (experimental)"),
     ("FPS sınırı", "FPS limit"),
     ("Sınırsız", "Unlimited"),
+    ("Genel", "General"),
+    ("Sahne çözünürlüğü (DLSS)", "Scene resolution (DLSS)"),
+    ("DLSS modunun kendi boyutu", "The DLSS mode's own size"),
+    ("Vice modu", "Vice mod"),
+    ("Açık", "On"),
+    ("Açık + Boost", "On + Boost"),
+    ("Hazırla (tüm shader ve pipeline'lar)", "Prepare (every shader and pipeline)"),
+    ("Değişiklikler anında kaydedilir. F1 menüsündeki bütün ayarlar burada: sayfayı üstteki oklarla çevir.", "Changes are saved at once. Every setting of the F1 menu is here: the arrows at the top turn the page."),
     // The launcher: the rest.
     ("Darner motoru üzerine geliştirilmiştir", "Built on the Darner engine"),
     ("GRAFİK AYARLARI", "GRAPHICS SETTINGS"),
@@ -119,6 +127,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Hızı ekran kartı sınırlıyor", "Limited by the graphics card"),
     ("Ekran kartı belleği az gelebilir: doku kalitesini düşür", "Video memory may run short: lower textures"),
     ("bilinmiyor", "unknown"),
+    ("Varsayılan", "Default"),
     ("OYUN HAZIRLIĞI", "GAME PREPARATION"),
     ("HAZIR", "READY"),
     ("KISMEN HAZIR", "PARTLY READY"),
@@ -146,6 +155,7 @@ const TABLE: &[(&str, &str)] = &[
     ("Bir kere yapılır, oyun oynarken bunları yapmak için durmasın diye.", "Done once, so that the game does not stop to do it while you play."),
     ("Şimdi oyna: yapılanlar kalır, kalanlar oyunda gerektikçe yapılır.", "Play now: what is made stays, the rest is made in the game as needed."),
     ("Şimdi oyna", "Play now"),
+    ("Bitince oyun kendiliğinden açılır. Kapatırsan yapılanlar kalır, sonra kaldığı yerden sürer.", "The game starts by itself when it is done. Closed, what is made stays and it goes on from there next time."),
 ];
 
 #[cfg(test)]

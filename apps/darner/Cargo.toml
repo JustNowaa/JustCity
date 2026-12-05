@@ -38,7 +38,7 @@ diagnostics = [
     "darner-shader/diagnostics",
 ]
 # The A/B switches (`DARNER_AB`) in a build without the rest of diagnostics.
-ab = ["darner-hle/ab"]
+ab = ["darner-hle/ab", "darner-loader/sampler"]
 # The benchmark kit's remote block (`DARNER_REMOTE`), a benchmark tool through which
 # an outside program reads and writes the game's state. Off by default; never in a
 # release build.
