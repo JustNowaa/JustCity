@@ -146,6 +146,9 @@ const TABLE: &[(&str, &str)] = &[
     ("Hızlı hazırla", "Quick prepare"),
     ("Hazırla (önerilen)", "Full prepare"),
     ("Hazırla ve oyna", "Prepare and play"),
+    ("FSR dosyalarını indir (AMD, 85 MB)", "Download FSR files (AMD, 85 MB)"),
+    ("FSR dosyaları indiriliyor…", "Downloading FSR files…"),
+    ("İndirilemedi: tekrar dene", "Download failed: try again"),
     ("Vazgeç", "Back"),
     ("Önce oyunu hazırlaman gerekiyor", "The game has to be prepared first"),
     // The preload's window.

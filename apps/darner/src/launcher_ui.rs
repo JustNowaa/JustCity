@@ -300,16 +300,16 @@ fn fsr_note(menu: &[(String, String)], fsr: (bool, bool)) -> Option<&'static str
     let t = crate::lang::t;
     match (saved(menu, "DARNER_MENU_FG_TYPE"), fsr) {
         ("fsr", (false, _)) => Some(t(
-            "FSR 3 seçili ama AMD'nin dosyaları bu bilgisayarda yok: OYNA'dan sonra açılan siyah pencerede indirme sorusuna Y de (AMD'nin GitHub'ından, 30 MB). İnmeden frame generation çalışmaz. FSR 3 ayrıca DLSS'in açık olmasını ister.",
-            "FSR 3 is chosen but AMD's files are not on this PC: answer Y to the download question in the black window after PLAY (from AMD's GitHub, 30 MB). Without them frame generation stays off. FSR 3 also needs DLSS on.",
+            "FSR 3 seçili ama AMD'nin dosyaları bu bilgisayarda yok: sağdaki \"FSR dosyalarını indir\" düğmesi AMD'nin GitHub'ından indirir (85 MB). İnmeden frame generation çalışmaz. FSR 3 ayrıca DLSS'in açık olmasını ister.",
+            "FSR 3 is chosen but AMD's files are not on this PC: the button \"Download FSR files\" on the right fetches them from AMD's GitHub (85 MB). Without them frame generation stays off. FSR 3 also needs DLSS on.",
         )),
         ("fsr", _) if saved(menu, DLSS) == "off" => Some(t(
             "FSR 3 frame generation DLSS'in büyütmesiyle çalışır: DLSS kapalıyken çalışmaz. DLSS'i olmayan kartlarda FSR 4'ü seç.",
             "FSR 3 frame generation works with DLSS's upscaling: not with DLSS off. On a card without DLSS choose FSR 4.",
         )),
         ("fsr4", (_, false)) => Some(t(
-            "FSR 4 seçili ama AMD'nin dosyaları bu bilgisayarda eksik: JustCity get-fsr komutu hepsini AMD'nin GitHub'ından indirir (85 MB). İnmeden FSR 4 çalışmaz.",
-            "FSR 4 is chosen but AMD's files are missing on this PC: the command JustCity get-fsr fetches them all from AMD's GitHub (85 MB). Without them FSR 4 stays off.",
+            "FSR 4 seçili ama AMD'nin dosyaları bu bilgisayarda eksik: sağdaki \"FSR dosyalarını indir\" düğmesi hepsini AMD'nin GitHub'ından indirir (85 MB). İnmeden FSR 4 çalışmaz.",
+            "FSR 4 is chosen but AMD's files are missing on this PC: the button \"Download FSR files\" on the right fetches them all from AMD's GitHub (85 MB). Without them FSR 4 stays off.",
         )),
         _ => None,
     }
@@ -324,6 +324,40 @@ static CHOICE: AtomicU8 = AtomicU8::new(0);
 static HOVER: AtomicU8 = AtomicU8::new(0);
 /// The question before playing unprepared is up.
 static ASKING: AtomicBool = AtomicBool::new(false);
+/// The fetching of AMD's files from the window's button (9 in `HOVER`): 0 not asked for, 1
+/// running, 2 it ended without the files.
+static FETCH: AtomicU8 = AtomicU8::new(0);
+
+/// The button's text, or `None` with all of AMD's files on this PC (no button then).
+fn fetch_label(fsr: (bool, bool)) -> Option<&'static str> {
+    match FETCH.load(Ordering::Relaxed) {
+        1 => Some("FSR dosyaları indiriliyor…"),
+        _ if fsr.0 && fsr.1 => None,
+        2 => Some("İndirilemedi: tekrar dene"),
+        _ => Some("FSR dosyalarını indir (AMD, 85 MB)"),
+    }
+}
+
+/// Runs this program's `get-fsr` in a console window of its own (its progress and what went
+/// wrong are read there) and, when that has ended, looks for the files again; `done` is then
+/// called on the waiting thread. Nothing while one runs.
+fn fetch_fsr(done: impl FnOnce() + Send + 'static) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
+    if FETCH.swap(1, Ordering::Relaxed) == 1 {
+        return;
+    }
+    std::thread::spawn(move || {
+        let ran = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).arg("get-fsr").creation_flags(CREATE_NEW_CONSOLE).status());
+        let fsr = crate::play::fsr_files();
+        if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            state.fsr = fsr;
+        }
+        FETCH.store(if ran.is_ok_and(|s| s.success()) && fsr.0 { 0 } else { 2 }, Ordering::Relaxed);
+        done();
+    });
+}
 
 fn saved<'a>(menu: &'a [(String, String)], var: &str) -> &'a str {
     menu.iter().rev().find(|(k, _)| k == var).map_or("", |(_, v)| v.as_str())
@@ -602,7 +636,7 @@ pub(crate) fn run() -> Choice {
 mod window {
     use super::{
         ASKING, CHOICE, CONSOLE, DLSS, HOVER, Ordering, PER_PAGE, Prepared, SCALE, STATE, State, choose_tab, estimate, guess_lines, on_screen,
-        fsr_note, prepared_lines, saved, short_name, shown_value, step, switch_language, turn_page,
+        fetch_fsr, fetch_label, fsr_note, prepared_lines, saved, short_name, shown_value, step, switch_language, turn_page,
     };
     use crate::preload_ui::window::{
         BACK, DIM, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_VCENTER, EDGE, GREEN, GREEN_HOT, INK, SOFT, TRACK, VK_RETURN, WHITE, fill,
@@ -672,6 +706,9 @@ mod window {
     /// Under the rows of a tab with more than fit: which part is shown, the part before on its
     /// left half and the part after on its right.
     const PAGES: [i32; 4] = [VALUE.0, ROW_TOP + ROW_STEP * PER_PAGE as i32 + 2, VALUE.1, ROW_TOP + ROW_STEP * PER_PAGE as i32 + 28];
+    /// Fetches AMD's FSR files, between the preparing and PLAY; there while some are missing.
+    /// 9 in `HOVER`.
+    const FSR: [i32; 4] = [SIDE, READY[3] + 22, RIGHT, READY[3] + 58];
     /// The TR/EN switch, in the sky. 8 in `HOVER`.
     const LANGUAGE: [i32; 4] = [RIGHT - 78, 10, RIGHT, 36];
     /// The question's: prepare, back.
@@ -704,10 +741,13 @@ mod window {
         if inside(rect(LANGUAGE)) {
             return 8;
         }
-        let (tabs, rows, parts) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0, 1), |s| {
+        let (tabs, rows, parts, fetch) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0, 1, false), |s| {
             let (rows, _, parts) = on_screen(s);
-            (s.pages.len(), rows.len(), parts)
+            (s.pages.len(), rows.len(), parts, fetch_label(s.fsr).is_some())
         });
+        if fetch && inside(rect(FSR)) {
+            return 9;
+        }
         if let Some(tab) = (0..tabs.min(TABS_MOST)).find(|tab| inside(rect(tab_box(*tab)))) {
             return 60 + tab as u8;
         }
@@ -979,6 +1019,9 @@ mod window {
             text(dc, "EN", [middle, LANGUAGE[1], LANGUAGE[2], LANGUAGE[3]], 13, 700, if turkish { DIM } else { WHITE }, DT_CENTER | DT_VCENTER);
             guess(dc, state);
             ready(dc, state, if asking { 0 } else { hover });
+            if let Some(label) = fetch_label(state.fsr) {
+                button(dc, FSR, label, false, !asking && hover == 9, 13);
+            }
             for (id, at, label) in BUTTONS.iter().filter(|(id, _, _)| *id < 3) {
                 button(dc, *at, label, *id == 1, !asking && hover == *id, if *id == 1 { 18 } else { 14 });
             }
@@ -1053,6 +1096,16 @@ mod window {
                         7 => back(),
                         8 => {
                             switch_language();
+                            redraw();
+                        }
+                        9 => {
+                            // (The window's handle as a number: the waiting thread only asks
+                            // for a repaint with it, which any thread may.)
+                            let window = hwnd as usize;
+                            fetch_fsr(move || {
+                                // SAFETY: a repaint asked of a window; one that is gone refuses.
+                                unsafe { InvalidateRect(window as HWND, std::ptr::null(), 0) };
+                            });
                             redraw();
                         }
                         page @ 40..=41 => {
