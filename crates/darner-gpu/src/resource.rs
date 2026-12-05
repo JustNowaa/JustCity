@@ -987,12 +987,24 @@ pub(crate) fn alias_share() -> bool {
     // removed the device (DXGI_ERROR_INVALID_CALL) at frame 5 of two runs, each right after the
     // first shared copy; with DARNER_ALIAS_SHARE=0 the same PC ran 38,000 frames (2026-12-05).
     // `DARNER_ALIAS_SHARE=amd` asks for it there all the same.
+    // Nor where the CPU cannot map the card's memory (no GPU upload heaps): an RTX 3060 Ti
+    // without them (driver 621.24, Windows 22631) lost its device the same way, 0.2 ms after
+    // the second shared copy, in 3 runs of 3 with the switch on and none of 4 with it off
+    // (a tester's logs, 2026-12-05). The cards it is known to run on (RTX 5080, RTX 4050) have
+    // them; what ties the two together is not known. `DARNER_ALIAS_SHARE=force`: everywhere.
     static GIVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_ALIAS_SHARE").is_some_and(|v| v == "1" || v == "amd"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_ALIAS_SHARE").is_some_and(|v| v == "1" || v == "amd" || v == "force"))
         && casting_support().1
         && *GIVEN.get_or_init(|| {
-            std::env::var_os("DARNER_ALIAS_SHARE").is_some_and(|v| v == "amd")
-                || !crate::host::host().is_some_and(|host| crate::indirect::amd(&host.device))
+            let asked = std::env::var_os("DARNER_ALIAS_SHARE");
+            let on = asked.as_ref().is_some_and(|v| v == "force")
+                || crate::host::host().is_none_or(|host| {
+                    (asked.as_ref().is_some_and(|v| v == "amd") || !crate::indirect::amd(&host.device)) && host.mapped_card_memory()
+                });
+            if !on {
+                tracing::info!("textures placed over one another keep their own host copies on this card (DARNER_ALIAS_SHARE=force: shared all the same)");
+            }
+            on
         })
 }
 
