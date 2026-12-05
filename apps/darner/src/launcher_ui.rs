@@ -35,7 +35,7 @@ struct Row {
     about: String,
 }
 
-/// A page of rows: [`PER_PAGE`] at most.
+/// A tab of the window: a group of rows, [`PER_PAGE`] of them on screen at a time.
 struct Page {
     name: String,
     rows: Vec<Row>,
@@ -58,7 +58,7 @@ const PRESET: &str = "DARNER_MENU_PRESET";
 /// The scene's size as a share of the picture's (`darner-gpu`, `streamline::custom_scale`).
 const SCALE: &str = "DARNER_DLSS_SCALE";
 /// The rows a page shows.
-const PER_PAGE: usize = 8;
+const PER_PAGE: usize = 9;
 
 /// The first page: what is changed most.
 const GENERAL: &[Own] = &[
@@ -73,9 +73,9 @@ const GENERAL: &[Own] = &[
     },
     Own {
         var: RES,
-        label: "Çözünürlük (Kaliteli)",
+        label: "Görüntü çözünürlüğü",
         values: &[("1440", "2560x1440"), ("1080to1440", "1920x1080 → 2560x1440"), ("4k", "3840x2160")],
-        about: ("Kaliteli profilin görüntü boyutu. Hızlı profilde görüntü 1920x1080'dir.", "The picture's size in the Quality profile. In the Fast profile the picture is 1920x1080."),
+        about: ("Kaliteli profilin görüntü boyutu.", "The picture's size in the Quality profile."),
     },
     Own {
         var: DLSS,
@@ -95,9 +95,9 @@ const GENERAL: &[Own] = &[
     },
     Own {
         var: SCALE,
-        label: "Sahne çözünürlüğü (DLSS)",
+        label: "Oyun çözünürlüğü",
         values: &[
-            ("", "DLSS modunun kendi boyutu"),
+            ("", "otomatik"),
             ("66", "66"),
             ("63", "63"),
             ("60", "60"),
@@ -113,8 +113,8 @@ const GENERAL: &[Own] = &[
             ("33", "33"),
         ],
         about: (
-            "Oyunun çizdiği sahnenin boyutu, görüntünün yüzdesi olarak: DLSS modlarının sabit boyutları yerine dilediğini seç. Küçüldükçe FPS artar, görüntü yumuşar. DLSS açıkken çalışır; %66'dan büyüğüne oyunun belleği yetmez.",
-            "The size of the scene the game draws, as a share of the picture: any size in place of the DLSS modes' fixed ones. Smaller is faster and softer. Works with DLSS on; the game has no memory for more than 66%.",
+            "Oyunun çizdiği boyut: dilediğini seç, DLSS onu ekrana büyütür (Hızlı profilde 1920x1080'e). Küçüldükçe FPS artar, görüntü yumuşar. DLSS açıkken seçilir; %66'dan büyüğüne oyunun belleği yetmez.",
+            "The size the game draws at: choose any, DLSS upscales it to the screen (to 1920x1080 in the Fast profile). Smaller is faster and softer. Chosen with DLSS on; the game has no memory for more than 66%.",
         ),
     },
     Own {
@@ -234,8 +234,8 @@ fn pretty(text: &str, turkish: bool) -> String {
     said
 }
 
-/// The window's pages in the language chosen: its own first page, then every page of the F1
-/// menu with all its rows (`darner_hle::launcher_rows`), [`PER_PAGE`] rows a page.
+/// The window's tabs in the language chosen: its own first one, then every page of the F1
+/// menu with all its rows (`darner_hle::launcher_rows`).
 fn pages() -> Vec<Page> {
     let turkish = crate::lang::turkish();
     let l = crate::lang::l;
@@ -263,10 +263,8 @@ fn pages() -> Vec<Page> {
         if page == "framegen" {
             of.extend(WITH_FRAMEGEN.iter().map(own));
         }
-        let parts = of.chunks(PER_PAGE).count();
-        for (i, part) in of.chunks(PER_PAGE).enumerate() {
-            let name = if parts > 1 { format!("{} {}/{parts}", say(name), i + 1) } else { say(name) };
-            pages.push(Page { name, rows: part.to_vec() });
+        if !of.is_empty() {
+            pages.push(Page { name: say(name), rows: of });
         }
     }
     pages
@@ -285,9 +283,10 @@ struct State {
     pc: Pc,
     /// The last save failed: said in the window.
     failed: bool,
-    /// The rows, by page ([`pages`]), and the page shown.
+    /// The rows, by tab ([`pages`]), the tab shown, and which [`PER_PAGE`] rows of it.
     pages: Vec<Page>,
     page: usize,
+    part: usize,
     /// AMD's files for FSR 3 frame generation are on this PC, and the upscaler FSR 4 needs
     /// with them ([`crate::play::fsr_files`]).
     fsr: (bool, bool),
@@ -372,10 +371,26 @@ fn stepped(row: &Row, now: &str, steps: isize) -> String {
     row.values[at as usize].0.clone()
 }
 
+/// A row that does nothing in the profile chosen: the other profile's size. Not shown.
+fn hidden(var: &str, menu: &[(String, String)]) -> bool {
+    let series_s = saved(menu, CONSOLE) != "series-x";
+    (var == RES && series_s) || (var == S_RES && !series_s)
+}
+
+/// The rows on screen: those of the tab shown that apply, [`PER_PAGE`] of them; which part
+/// of the tab they are, and how many parts it has.
+fn on_screen(state: &State) -> (Vec<Row>, usize, usize) {
+    let all: Vec<Row> =
+        state.pages.get(state.page).map_or(Vec::new(), |p| p.rows.iter().filter(|r| !hidden(&r.var, &state.menu)).cloned().collect());
+    let parts = all.len().div_ceil(PER_PAGE).max(1);
+    let part = state.part.min(parts - 1);
+    (all.into_iter().skip(part * PER_PAGE).take(PER_PAGE).collect(), part, parts)
+}
+
 fn step(row: usize, steps: isize) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else { return };
-    let Some(row) = state.pages.get(state.page).and_then(|p| p.rows.get(row)).cloned() else { return };
+    let Some(row) = on_screen(state).0.get(row).cloned() else { return };
     let value = stepped(&row, saved(&state.menu, &row.var), steps);
     let lines = changes(&state.menu, &row.var, &value);
     let pairs: Vec<(&str, &str)> = lines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -383,27 +398,59 @@ fn step(row: usize, steps: isize) {
     state.menu.extend(lines);
 }
 
-/// The page `steps` after the one shown, around.
-fn turn_page(steps: isize) {
+/// The part of the tab `steps` after the one shown: `around` from the last to the first, or
+/// stopping at the ends (the wheel).
+fn turn_page(steps: isize, around: bool) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else { return };
-    let n = state.pages.len().max(1) as isize;
-    state.page = (state.page as isize + steps).rem_euclid(n) as usize;
+    let (_, part, parts) = on_screen(state);
+    let to = part as isize + steps;
+    state.part = if around { to.rem_euclid(parts as isize) } else { to.clamp(0, parts as isize - 1) } as usize;
+}
+
+/// Shows a tab from its first row.
+fn choose_tab(tab: usize) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = state.as_mut() else { return };
+    if tab < state.pages.len() {
+        (state.page, state.part) = (tab, 0);
+    }
 }
 
 /// How the window names a row's saved value: its name in the row, or the value itself; the
 /// scene's size as its share and its pixels for the picture of the profile chosen.
 fn shown_value(row: &Row, menu: &[(String, String)]) -> String {
     let now = saved(menu, &row.var);
-    if row.var == SCALE
-        && let Ok(percent) = now.parse::<u32>()
-    {
-        let (w, h) = match (saved(menu, CONSOLE) != "series-x", saved(menu, RES)) {
+    if row.var == SCALE {
+        // In pixels, as a game's settings say a resolution: the size drawn, of the picture of
+        // the profile chosen.
+        let series_s = saved(menu, CONSOLE) != "series-x";
+        let (w, h) = match (series_s, saved(menu, RES)) {
             (true, _) => (1920, 1080),
             (false, "4k") => (3840, 2160),
             (false, _) => (2560, 1440),
         };
-        return format!("%{percent}  ·  {}x{}", w * percent / 100, h * percent / 100);
+        let dlss = match saved(menu, DLSS) {
+            "" => crate::play::default_of(DLSS).unwrap_or("quality"),
+            mode => mode,
+        };
+        let size = |share: u32| format!("{}x{}", w * share / 1000, h * share / 1000);
+        return match (dlss, now.parse::<u32>()) {
+            // Without DLSS the game's own sizes hold.
+            ("off", _) if series_s => "1280x720".to_owned(),
+            ("off", _) if saved(menu, RES) == "1080to1440" => "1920x1080".to_owned(),
+            ("off" | "dlaa", _) => format!("{w}x{h}"),
+            (_, Ok(percent)) => format!("{}  ·  %{percent}", size(percent * 10)),
+            (mode, _) => {
+                let share = match mode {
+                    "balanced" => 580,
+                    "performance" => 500,
+                    "ultraperformance" => 333,
+                    _ => 667,
+                };
+                format!("{}  ·  {}", size(share), crate::lang::l("otomatik"))
+            }
+        };
     }
     let named = |value: &str| row.values.iter().find(|(v, _)| v == value).map(|(_, s)| s.clone());
     if let Some(name) = named(now) {
@@ -535,6 +582,7 @@ pub(crate) fn run() -> Choice {
         failed: false,
         pages: pages(),
         page: 0,
+        part: 0,
         fsr: crate::play::fsr_files(),
     });
     CHOICE.store(0, Ordering::Relaxed);
@@ -553,7 +601,7 @@ pub(crate) fn run() -> Choice {
 
 mod window {
     use super::{
-        ASKING, CHOICE, CONSOLE, DLSS, HOVER, Ordering, PER_PAGE, Prepared, RES, S_RES, SCALE, STATE, State, estimate, guess_lines,
+        ASKING, CHOICE, CONSOLE, DLSS, HOVER, Ordering, PER_PAGE, Prepared, SCALE, STATE, State, choose_tab, estimate, guess_lines, on_screen,
         fsr_note, prepared_lines, saved, short_name, shown_value, step, switch_language, turn_page,
     };
     use crate::preload_ui::window::{
@@ -577,20 +625,34 @@ mod window {
     const VK_ESCAPE: usize = 0x1B;
     const DT_WORDBREAK: u32 = 0x10;
     /// The client area at 96 dots an inch.
-    const SIZE: (i32, i32) = (860, 612);
-    const HEADER: i32 = 150;
-    const LEFT: i32 = 28;
-    const RIGHT: i32 = SIZE.0 - 28;
-    const ROW_TOP: i32 = 196;
-    const ROW_STEP: i32 = 38;
-    const ROW_HEIGHT: i32 = 32;
-    const VALUE: (i32, i32) = (244, 512);
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    /// The client area at 96 dots an inch. Laid out as a game's settings: the tabs on the
+    /// left, the rows of the tab chosen in the middle, the guess and the preparing on the right.
+    const SIZE: (i32, i32) = (1064, 672);
+    const HEADER: i32 = 128;
+    const LEFT: i32 = 20;
+    const RIGHT: i32 = SIZE.0 - 20;
+    /// Where the tabs, the rows and the right column begin.
+    const TOP: i32 = HEADER + 14;
+    /// The tabs: their column, and how far apart they are.
+    const TABS: (i32, i32) = (LEFT, LEFT + 176);
+    const TAB_STEP: i32 = 34;
+    const TAB_HEIGHT: i32 = 29;
+    /// The most tabs there is room for.
+    const TABS_MOST: usize = 13;
+    const ROWS_LEFT: i32 = TABS.1 + 20;
+    const ROW_TOP: i32 = TOP;
+    const ROW_STEP: i32 = 40;
+    const ROW_HEIGHT: i32 = 34;
+    const VALUE: (i32, i32) = (444, 728);
+    /// Under the rows: what the row under the pointer does.
+    const ABOUT: [i32; 4] = [ROWS_LEFT, ROW_TOP + ROW_STEP * PER_PAGE as i32 + 38, VALUE.1, 652];
     /// The right column: the guess and the preparing.
-    const SIDE: i32 = 536;
-    const GUESS: [i32; 4] = [SIDE, 166, RIGHT, 356];
-    const READY: [i32; 4] = [SIDE, 368, RIGHT, 530];
+    const SIDE: i32 = 748;
+    const GUESS: [i32; 4] = [SIDE, TOP, RIGHT, TOP + 190];
+    const READY: [i32; 4] = [SIDE, TOP + 202, RIGHT, TOP + 364];
     /// The question, over the middle of the window.
-    const ASK: [i32; 4] = [150, 166, 710, 474];
+    const ASK: [i32; 4] = [252, 176, 812, 484];
 
     const PINK: u32 = GREEN;
     const ORANGE: u32 = GREEN_HOT;
@@ -603,12 +665,13 @@ mod window {
     /// quit, the quick compile, compile all.
     /// (No quick compile any more: the game is entered with every pipeline made.)
     const BUTTONS: [(u8, [i32; 4], &str); 3] = [
-        (1, [RIGHT - 190, 550, RIGHT, 592], "OYNA"),
-        (2, [LEFT, 550, LEFT + 96, 592], "Çık"),
+        (1, [SIDE, 600, RIGHT, 652], "OYNA"),
+        (2, [TABS.0, 616, TABS.1, 652], "Çık"),
         (4, [SIDE + 16, READY[3] - 50, RIGHT - 16, READY[3] - 16], "Hazırla (tüm shader ve pipeline'lar)"),
     ];
-    /// The page's name, with the page before on its left half and the page after on its right.
-    const PAGES: [i32; 4] = [LEFT, 160, VALUE.1, 188];
+    /// Under the rows of a tab with more than fit: which part is shown, the part before on its
+    /// left half and the part after on its right.
+    const PAGES: [i32; 4] = [VALUE.0, ROW_TOP + ROW_STEP * PER_PAGE as i32 + 2, VALUE.1, ROW_TOP + ROW_STEP * PER_PAGE as i32 + 28];
     /// The TR/EN switch, in the sky. 8 in `HOVER`.
     const LANGUAGE: [i32; 4] = [RIGHT - 78, 10, RIGHT, 36];
     /// The question's: prepare, back.
@@ -623,6 +686,12 @@ mod window {
         [VALUE.0, top, VALUE.1, top + ROW_HEIGHT]
     }
 
+    /// A tab's box in the left column.
+    fn tab_box(tab: usize) -> [i32; 4] {
+        let top = TOP + TAB_STEP * tab as i32;
+        [TABS.0, top, TABS.1, top + TAB_HEIGHT]
+    }
+
     /// What is at a point of the client area (pixels), as `HOVER` numbers it.
     fn thing_at(x: i32, y: i32) -> u8 {
         let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
@@ -635,11 +704,17 @@ mod window {
         if inside(rect(LANGUAGE)) {
             return 8;
         }
+        let (tabs, rows, parts) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0, 1), |s| {
+            let (rows, _, parts) = on_screen(s);
+            (s.pages.len(), rows.len(), parts)
+        });
+        if let Some(tab) = (0..tabs.min(TABS_MOST)).find(|tab| inside(rect(tab_box(*tab)))) {
+            return 60 + tab as u8;
+        }
         let r = rect(PAGES);
-        if inside(r) {
+        if parts > 1 && inside(r) {
             return 40 + u8::from(x >= (r.left + r.right) / 2);
         }
-        let rows = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.pages.get(s.page).map(|p| p.rows.len())).unwrap_or(0);
         for row in 0..rows.min(PER_PAGE) {
             let r = rect(value_box(row));
             if inside(r) {
@@ -743,9 +818,9 @@ mod window {
                 x += scaled(w);
                 i += 1;
             }
-            text(dc, "JustCity", [LEFT + 2, 30, RIGHT, 92], 50, 800, rgb(96, 16, 96), DT_LEFT);
-            text(dc, "JustCity", [LEFT, 28, RIGHT, 90], 50, 800, WHITE, DT_LEFT);
-            text(dc, "Darner motoru üzerine geliştirilmiştir", [LEFT + 2, 90, RIGHT, 110], 13, 600, rgb(255, 226, 238), DT_LEFT);
+            text(dc, "JustCity", [LEFT + 10, 16, RIGHT, 74], 46, 800, rgb(96, 16, 96), DT_LEFT);
+            text(dc, "JustCity", [LEFT + 8, 14, RIGHT, 72], 46, 800, WHITE, DT_LEFT);
+            text(dc, "Darner motoru üzerine geliştirilmiştir", [LEFT + 10, 70, RIGHT, 90], 13, 600, rgb(255, 226, 238), DT_LEFT);
         }
     }
 
@@ -841,31 +916,42 @@ mod window {
             fill(dc, client, BACK);
             SetBkMode(dc, 1);
             header(dc, client.right);
-            // The page: its name and its number, the arrows turn it.
-            let turning = (!asking && (40..=41).contains(&hover)).then_some(hover - 40);
-            round(dc, PAGES, 12, if turning.is_some() { TRACK } else { PANEL }, if turning.is_some() { PINK } else { EDGE });
-            let page = state.pages.get(state.page);
-            let name = page.map_or(String::new(), |p| format!("{}   ·   {} / {}", p.name, state.page + 1, state.pages.len()));
-            text(dc, &name, PAGES, 13, 700, PINK, DT_CENTER | DT_VCENTER);
-            let turn = |side: u8| if turning == Some(side) { ORANGE } else { SOFT };
-            text(dc, "‹", [PAGES[0] + 2, PAGES[1], PAGES[0] + 32, PAGES[3] - 3], 20, 700, turn(0), DT_CENTER | DT_VCENTER);
-            text(dc, "›", [PAGES[2] - 32, PAGES[1], PAGES[2] - 2, PAGES[3] - 3], 20, 700, turn(1), DT_CENTER | DT_VCENTER);
-            let rows = page.map_or(&[][..], |p| &p.rows[..]);
+            // The tabs, as the groups of a game's settings: the one shown is lit.
+            round(dc, [TABS.0 - 6, TOP - 6, TABS.1 + 6, 608], 14, PANEL, EDGE);
+            for (i, tab) in state.pages.iter().enumerate().take(TABS_MOST) {
+                let at = tab_box(i);
+                let (chosen, over) = (i == state.page, !asking && hover == 60 + i as u8);
+                if chosen {
+                    round(dc, at, 10, TRACK, PINK);
+                    round(dc, [at[0] + 6, at[1] + 7, at[0] + 10, at[3] - 7], 4, PINK, PINK);
+                } else if over {
+                    round(dc, at, 10, CARD, EDGE);
+                }
+                let colour = if chosen || over { WHITE } else { SOFT };
+                text(dc, &tab.name, [at[0] + 18, at[1], at[2] - 6, at[3]], 13, if chosen { 700 } else { 500 }, colour, DT_LEFT | DT_VCENTER);
+            }
+            let (rows, part, parts) = on_screen(state);
+            // A tab with more rows than fit: its parts, the arrows (or the wheel) turn them.
+            if parts > 1 {
+                let turning = (!asking && (40..=41).contains(&hover)).then_some(hover - 40);
+                round(dc, PAGES, 12, if turning.is_some() { TRACK } else { PANEL }, if turning.is_some() { PINK } else { EDGE });
+                text(dc, &format!("{} / {parts}", part + 1), PAGES, 12, 700, PINK, DT_CENTER | DT_VCENTER);
+                let turn = |side: u8| if turning == Some(side) { ORANGE } else { SOFT };
+                text(dc, "‹", [PAGES[0] + 2, PAGES[1], PAGES[0] + 32, PAGES[3] - 3], 18, 700, turn(0), DT_CENTER | DT_VCENTER);
+                text(dc, "›", [PAGES[2] - 32, PAGES[1], PAGES[2] - 2, PAGES[3] - 3], 18, 700, turn(1), DT_CENTER | DT_VCENTER);
+            }
             let dlss = saved(&state.menu, DLSS);
             for (i, row) in rows.iter().enumerate().take(PER_PAGE) {
-                // The size of the profile that is not chosen changes nothing: dimmed. So is the
-                // scene's own size without DLSS to upscale it.
-                let unused = (row.var == S_RES && !series_s)
-                    || (row.var == RES && series_s)
-                    || (row.var == SCALE && matches!(dlss, "off" | "dlaa"));
+                // Without DLSS to upscale it the game draws at its own size: said, dimmed.
+                let unused = row.var == SCALE && (matches!(dlss, "off" | "dlaa") || (dlss.is_empty() && !series_s));
                 let at = value_box(i);
                 // (A long name of the menu's in a smaller size, so that it fits before the box.)
                 let size = match row.label.chars().count() {
-                    0..=27 => 14,
-                    28..=33 => 12,
+                    0..=26 => 14,
+                    27..=32 => 12,
                     _ => 10,
                 };
-                text(dc, &row.label, [LEFT, at[1], VALUE.0 - 8, at[3]], size, 400, if unused { DIM } else { SOFT }, DT_LEFT | DT_VCENTER);
+                text(dc, &row.label, [ROWS_LEFT, at[1], VALUE.0 - 8, at[3]], size, 400, if unused { DIM } else { SOFT }, DT_LEFT | DT_VCENTER);
                 let over = (!asking && (10..40).contains(&hover) && usize::from(hover - 10) / 2 == i).then_some((hover - 10) % 2);
                 round(dc, at, 12, if over.is_some() { TRACK } else { CARD }, if over.is_some() { PINK } else { EDGE });
                 let shown = shown_value(row, &state.menu);
@@ -874,17 +960,16 @@ mod window {
                 text(dc, "‹", [at[0] + 2, at[1], at[0] + 32, at[3] - 3], 20, 700, arrow(0), DT_CENTER | DT_VCENTER);
                 text(dc, "›", [at[2] - 32, at[1], at[2] - 2, at[3] - 3], 20, 700, arrow(1), DT_CENTER | DT_VCENTER);
             }
-            let under = ROW_TOP + ROW_STEP * PER_PAGE as i32 + 2;
             // Under the rows: what the row under the pointer does.
             let pointed = (!asking && (10..40).contains(&hover)).then(|| rows.get(usize::from(hover - 10) / 2)).flatten();
             if state.failed {
-                text(dc, "Ayar kaydedilemedi: ayar dosyasına yazılamıyor.", [LEFT, under, VALUE.1, under + 20], 12, 400, AMBER, DT_LEFT);
+                para(dc, "Ayar kaydedilemedi: ayar dosyasına yazılamıyor.", ABOUT, 12, AMBER);
             } else if let Some(row) = pointed.filter(|r| !r.about.is_empty()) {
-                para(dc, &row.about, [LEFT, under - 2, VALUE.1, 548], 12, SOFT);
+                para(dc, &row.about, ABOUT, 12, SOFT);
             } else if let Some(note) = fsr_note(&state.menu, state.fsr) {
-                para(dc, note, [LEFT, under - 2, VALUE.1, 548], 12, AMBER);
+                para(dc, note, ABOUT, 12, AMBER);
             } else {
-                para(dc, "Değişiklikler anında kaydedilir. F1 menüsündeki bütün ayarlar burada: sayfayı üstteki oklarla çevir.", [LEFT, under, VALUE.1, 548], 12, DIM);
+                para(dc, "Soldan bir başlık seç, ayarı oklarla değiştir. Değişiklikler anında kaydedilir; bir ayarın üstüne gelince ne yaptığı burada yazar.", ABOUT, 12, DIM);
             }
             // The language switch: the one in use is bright.
             let turkish = crate::lang::turkish();
@@ -971,7 +1056,12 @@ mod window {
                             redraw();
                         }
                         page @ 40..=41 => {
-                            turn_page(if page == 41 { 1 } else { -1 });
+                            turn_page(if page == 41 { 1 } else { -1 }, true);
+                            HOVER.store(thing_at(x, y), Ordering::Relaxed);
+                            redraw();
+                        }
+                        tab @ 60.. => {
+                            choose_tab(usize::from(tab - 60));
                             HOVER.store(thing_at(x, y), Ordering::Relaxed);
                             redraw();
                         }
@@ -980,6 +1070,16 @@ mod window {
                             step(arrow / 2, if arrow % 2 == 1 { 1 } else { -1 });
                             redraw();
                         }
+                    }
+                    return 0;
+                }
+                WM_MOUSEWHEEL if !ASKING.load(Ordering::Relaxed) => {
+                    // The wheel turns a long tab's parts: towards the player is further down.
+                    let delta = (wparam >> 16 & 0xFFFF) as i16;
+                    if delta != 0 {
+                        turn_page(if delta < 0 { 1 } else { -1 }, false);
+                        HOVER.store(0, Ordering::Relaxed);
+                        redraw();
                     }
                     return 0;
                 }
@@ -1096,7 +1196,7 @@ mod tests {
     #[test]
     fn every_setting_of_the_menu_has_its_row() {
         let all = pages();
-        assert!(all.iter().all(|p| !p.rows.is_empty() && p.rows.len() <= PER_PAGE));
+        assert!(all.iter().all(|p| !p.rows.is_empty()));
         let has = |var: &str| all.iter().any(|p| p.rows.iter().any(|r| r.var == var));
         for row in darner_hle::launcher_rows() {
             assert!(has(row.var), "{} has no row", row.var);
@@ -1128,8 +1228,19 @@ mod tests {
     fn the_scene_size_is_shown_in_pixels() {
         let all = pages();
         let scale = all[0].rows.iter().find(|r| r.var == SCALE).unwrap();
-        assert_eq!(shown_value(scale, &menu(&[(CONSOLE, "series-s"), (SCALE, "50")])), "%50  ·  960x540");
-        assert_eq!(shown_value(scale, &menu(&[(CONSOLE, "series-x"), (RES, "1440"), (SCALE, "50")])), "%50  ·  1280x720");
+        assert_eq!(shown_value(scale, &menu(&[(CONSOLE, "series-s"), (SCALE, "50")])), "960x540  ·  %50");
+        assert_eq!(shown_value(scale, &menu(&[(CONSOLE, "series-x"), (RES, "1440"), (SCALE, "50")])), "1280x720  ·  %50");
+        // nothing chosen: the DLSS mode's own size; without DLSS the game's
+        assert_eq!(shown_value(scale, &menu(&[(CONSOLE, "series-s"), (DLSS, "performance")])), "960x540  ·  otomatik");
+        assert_eq!(shown_value(scale, &menu(&[(CONSOLE, "series-s"), (DLSS, "off"), (SCALE, "50")])), "1280x720");
+    }
+
+    #[test]
+    fn the_other_profiles_size_is_not_a_row() {
+        let s = menu(&[(CONSOLE, "series-s")]);
+        assert!(hidden(RES, &s) && !hidden(S_RES, &s) && !hidden(SCALE, &s));
+        let x = menu(&[(CONSOLE, "series-x")]);
+        assert!(!hidden(RES, &x) && hidden(S_RES, &x));
     }
 
     #[test]
