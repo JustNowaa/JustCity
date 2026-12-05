@@ -220,13 +220,40 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Takes the first upload of `resource`'s levels from `first` on, `there` of
-/// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
-pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
-    if on() { claim(resource, first, there) } else { None }
+/// Whether the first upload of a host copy that took the place of one with
+/// fewer levels is taken here too (`DARNER_UPLOAD_AHEAD_GROWN=0`: the pass's
+/// list records it, as before; on in the play defaults). Such a copy is as new as any other
+/// first one (made a moment ago, in the common state, used by no list): the
+/// slots that show the old copy go on showing it, and are made from the new
+/// one when its copy has run ([`finish`]).
+///
+/// In the testers' logs of 2026-12-05 these were all but every upload the
+/// pass recorded into its list (RTX 3070: 1890 uploaded in the list and 1988
+/// slots flipped in five seconds, beside 3534 taken here), at 0.1 to 0.25 ms
+/// of the pass's time each, where one taken here costs it 0.01 ms; and the
+/// pass stopped at its time in every frame.
+pub(crate) fn grown_on() -> bool {
+    on() && crate::asked_for!("DARNER_UPLOAD_AHEAD_GROWN")
 }
 
-fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+/// Since the start: uploads of grown copies taken here ([`grown_on`]).
+static GROWN: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start, uploads the texture pass recorded into its list, by why
+/// they were not taken here: the slot is made from this very record already
+/// (its texture's memory changed); the slot shows a copy that was moved
+/// whole; the host copy is not a new one; asked and turned down ([`claim`]);
+/// a bake's, or a slot shown at once.
+pub(crate) static LISTED_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Takes the first upload of `resource`'s levels from `first` on, `there` of
+/// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
+/// `grown`: a copy that took the place of one with fewer levels is taken too.
+pub(crate) fn take(resource: This, first: u32, there: u64, grown: bool) -> Option<Taken> {
+    if on() { claim(resource, first, there, grown) } else { None }
+}
+
+fn claim(resource: This, first: u32, there: u64, grown: bool) -> Option<Taken> {
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
@@ -242,7 +269,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
+        || (!grown && copy.grown.load(Relaxed))
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
@@ -275,6 +302,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
+    }
+    if copy.grown.load(Relaxed) {
+        GROWN.fetch_add(1, Relaxed);
     }
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     if !contained {
@@ -325,7 +355,15 @@ pub(crate) fn listed(copy: &HostTexture) {
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    drop(way);
+    let pass = usize::from(super::PICKING.get().is_some());
+    LISTED_WAITS[pass].fetch_add(1, Relaxed);
+    LISTED_WAITS[2 + pass].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
 }
+
+/// Since the start: waits of [`listed`] by draws' lists and by the texture
+/// pass, and their microseconds.
+static LISTED_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
@@ -490,6 +528,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        // A copy that took the place of one with fewer levels: the slots
+        // that show that one are made again, as after a list's upload of it
+        // (`upload_from`); this copy has run, so at the next texture pass.
+        if job.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed(job.staging.memory().0 as u64);
+        }
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -499,12 +543,27 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
             tracing::info!(
-                "textures uploaded ahead of the lists (DARNER_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists (DARNER_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists; {} of them of copies that took the place of one with fewer levels (DARNER_UPLOAD_AHEAD_GROWN=1); left to the pass's list: {} slots made from the record already, {} of a copy moved whole, {} of a host copy not new, {} turned down here, {} others; lists waited {} ms for uploads on their way here in {} waits of draws and {} ms in {} waits of the texture pass; the pass's own list uploads: {} asked, {} ms finding or making their staging buffers, {} ms asking what is mapped; {} slots went from an earlier view of their texture to the new one, {} ms after the asking in the mean",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
+                STATS[5].load(Relaxed),
+                GROWN.load(Relaxed),
+                LISTED_WHY[0].load(Relaxed),
+                LISTED_WHY[1].load(Relaxed),
+                LISTED_WHY[2].load(Relaxed),
+                LISTED_WHY[3].load(Relaxed),
+                LISTED_WHY[4].load(Relaxed),
+                LISTED_WAITS[2].load(Relaxed) / 1000,
+                LISTED_WAITS[0].load(Relaxed),
+                LISTED_WAITS[3].load(Relaxed) / 1000,
+                LISTED_WAITS[1].load(Relaxed),
+                super::PASS_STAGE_US[2].load(Relaxed),
+                super::PASS_STAGE_US[0].load(Relaxed) / 1000,
+                super::PASS_STAGE_US[1].load(Relaxed) / 1000,
+                crate::descriptor::host::FLIP_MS[0].load(Relaxed),
+                crate::descriptor::host::FLIP_MS[1].load(Relaxed) / crate::descriptor::host::FLIP_MS[0].load(Relaxed).max(1)
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -606,17 +665,17 @@ mod tests {
             return;
         }
         assert!(!there(texture));
-        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX, false) else { panic!("not taken") };
         let (told, heard) = std::sync::mpsc::channel();
         let also = told.clone();
-        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
+        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX, false) else { panic!("not known") };
         assert!(Arc::ptr_eq(&job, &same));
         job.then(move || told.send(1).unwrap());
         same.then(move || also.send(2).unwrap());
         send(&job);
         let wait = std::time::Duration::from_secs(20);
         assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
-        assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
+        assert!(there(texture) && claim(texture, 0, u64::MAX, false).is_none());
         // Level 0 as the card has it, and as the layout says.
         let layout = crate::resource::texture_memory(texture)
             .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
@@ -682,7 +741,7 @@ mod tests {
         if !crate::pool::fresh(&copy.texture) {
             return;
         }
-        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX, false) else { panic!("not taken") };
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
         job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));

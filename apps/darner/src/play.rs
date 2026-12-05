@@ -83,6 +83,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_INDIRECT_WINDOW", "1"),
     ("DARNER_INDIRECT_BATCH", "2"),
     ("DARNER_UPLOAD_AHEAD", "1"),
+    // the upload of a copy with more levels of a texture goes the same way (JustCity, 2026-12-05:
+    // sharper levels showed about 10 ms after they were asked for instead of some frames later)
+    ("DARNER_UPLOAD_AHEAD_GROWN", "1"),
     ("DARNER_SHOW_AFTER", "1"),
     // a slot written with another texture shows what it showed until the new one's upload has
     // run, not the neutral stand-in (discussion #4669, PR #4602); cam-city60: stand-in shown

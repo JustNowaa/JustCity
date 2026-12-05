@@ -1735,6 +1735,11 @@ thread_local! {
     pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Since the start, of the texture pass's uploads recorded into its list:
+/// microseconds finding or making the staging buffer, microseconds asking
+/// what of the memory is mapped, and how many.
+pub(crate) static PASS_STAGE_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
@@ -1760,7 +1765,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
-    let Some(staging) = staging(resource, &copy, first) else {
+    let making = PICKING.get().is_some().then(std::time::Instant::now);
+    let staging = staging(resource, &copy, first);
+    if let Some(making) = making {
+        PASS_STAGE_US[0].fetch_add(making.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        PASS_STAGE_US[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let Some(staging) = staging else {
         return;
     };
     UPLOAD_STAGED.set(true);
@@ -1841,10 +1852,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
     if prelude_uploads() && !baking {
         if no_wait() && fill_unlocked() {
+            let asking = picking.is_some().then(std::time::Instant::now);
             let there = match picking {
                 Some(there) if there != u64::MAX => there,
                 _ => mapped_bytes(staging.memory, staging.read),
             };
+            if let Some(asking) = asking {
+                PASS_STAGE_US[1].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+            }
             staging.expected.store(there, Relaxed);
         }
         if picking.is_some() {

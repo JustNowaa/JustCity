@@ -5191,9 +5191,18 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            // (`DARNER_UPLOAD_AHEAD_GROWN=1`: and that of a copy with more
+            // levels of a texture the slot shows by an earlier view; the
+            // slot goes on showing that one until this has run.)
+            let grown_ahead = shows_other && !moved && crate::texture::ahead::grown_on();
+            let ahead = if (late || grown_ahead) && !tabled && texture.is_some_and(crate::pool::fresh) {
                 rest(3, || {
-                    crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                    crate::texture::ahead::take(
+                        resource,
+                        first,
+                        there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
+                        grown_ahead,
+                    )
                 })
             } else {
                 None
@@ -5203,7 +5212,11 @@ impl State {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
                     if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
-                        host.texture_slot_show_ahead(job, index, handle, key);
+                        if late {
+                            host.texture_slot_show_ahead(job, index, handle, key);
+                        } else {
+                            host.texture_slot_flip_ahead(job, index, handle, key);
+                        }
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
@@ -5213,6 +5226,21 @@ impl State {
             if ahead.is_none() && crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if ahead.is_none() && !tabled {
+                let fresh = texture.is_some_and(crate::pool::fresh);
+                let why = if moved {
+                    1
+                } else if !late && !shows_other {
+                    usize::from(baking || sync_bake) * 4
+                } else if !fresh {
+                    2
+                } else if late || grown_ahead {
+                    3
+                } else {
+                    4
+                };
+                crate::texture::ahead::LISTED_WHY[why].fetch_add(1, Ordering::Relaxed);
             }
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
@@ -5243,7 +5271,7 @@ impl State {
             if moved && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
                 crate::resource::PARK_CHECK[crate::resource::CHECK_DEFERRED].fetch_add(1, Ordering::Relaxed);
                 shown(2, || host.texture_slot_flip_moved(list, index, handle, key));
-            } else if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+            } else if shows_other && ahead.is_none() && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
                 shown(2, || host.texture_slot_flip(list, index, handle, key));
             }
             if late && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {

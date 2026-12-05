@@ -433,7 +433,14 @@ struct Flip {
     /// old copy until the new one's upload has run
     /// ([`HostHeap::texture_slot_flip_moved`]).
     force: bool,
+    /// When it was asked (`crate::host::now_ms`).
+    asked: u64,
 }
+
+/// Since the start, slots that showed a texture by an earlier view and were
+/// made from their new one ([`Flip`] not `late`): how many, and the
+/// milliseconds from the asking until they were made.
+pub(crate) static FLIP_MS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether a title slot shows a texture that is new to it only once the
 /// submission with its upload has finished (`DARNER_SHOW_AFTER=1`; off).
@@ -4771,7 +4778,21 @@ impl HostHeap {
         let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late, force: false };
+            let flip = Flip { after: 0, heap, index, handle, key, late, force: false, asked: crate::host::now_ms() };
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+        });
+    }
+
+    /// [`HostHeap::texture_slot_flip`] of a slot whose new view's upload `job`
+    /// makes (`crate::texture::ahead::grown_on`): it shows what it showed
+    /// until that has run.
+    pub(crate) fn texture_slot_flip_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
+        if index >= self.count || key == 0 {
+            return;
+        }
+        let heap = std::ptr::from_ref(self) as usize;
+        job.then(move || {
+            let flip = Flip { after: 0, heap, index, handle, key, late: None, force: false, asked: crate::host::now_ms() };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -4805,7 +4826,7 @@ impl HostHeap {
             pending.push(PendingListFlip {
                 id,
                 origin,
-                flip: Flip { after: 0, heap, index, handle, key, late, force },
+                flip: Flip { after: 0, heap, index, handle, key, late, force, asked: crate::host::now_ms() },
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
@@ -5009,6 +5030,10 @@ impl HostHeap {
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
+                }
+                if f.late.is_none() && !f.force {
+                    FLIP_MS[0].fetch_add(1, Relaxed);
+                    FLIP_MS[1].fetch_add(crate::host::now_ms().saturating_sub(f.asked), Relaxed);
                 }
                 if let Some(since) = f.late {
                     late_flipped += 1;
@@ -6721,7 +6746,7 @@ impl HostHeap {
                     noneutral::count(noneutral::Site::NewLater, class, noneutral::Way::Kept, None, false);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, force: false };
+                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, force: false, asked: crate::host::now_ms() };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
@@ -13031,12 +13056,12 @@ mod bake_flip_tests {
             pending.push(PendingListFlip {
                 id: id1,
                 origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1), force: false },
+                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1), force: false, asked: crate::host::now_ms() },
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1), force: false },
+                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1), force: false, asked: crate::host::now_ms() },
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
@@ -13058,7 +13083,7 @@ mod bake_flip_tests {
                 pending.push(PendingListFlip {
                     id,
                     origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1), force: false },
+                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1), force: false, asked: crate::host::now_ms() },
                 });
             }
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
