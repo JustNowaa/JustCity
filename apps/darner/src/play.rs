@@ -1037,7 +1037,8 @@ fn seed_early_list(home: &Path) {
 /// JustCity: the settings a start has before the player saves any in F1, as if the menu's
 /// file held them (the author's own, 2026-12-04, on an RTX 4050 6 GB at 1440p): the Series S
 /// picture at 720 lines, DLSS quality to 1440p, medium textures, frame generation 2x where the
-/// card has one, mouse and keyboard. A line of the same name in the player's file wins.
+/// card has one, mouse and keyboard, and (2026-12-05) the light estimate at 0.8 with its
+/// reflection estimate on. A line of the same name in the player's file wins.
 const BASE_MENU: &[(&str, &str)] = &[
     ("DARNER_MENU_RES", "1080to1440"),
     ("DARNER_MENU_CONSOLE", "series-s"),
@@ -1055,8 +1056,8 @@ const BASE_MENU: &[(&str, &str)] = &[
     ("DARNER_INPLACE_VIEW", ""),
     ("DARNER_MNK", "1"),
     ("DARNER_MOUSE_CAPTURE", "1"),
-    ("DARNER_AMBIENT", ""),
-    ("DARNER_AMBIENT_SPECULAR", ""),
+    ("DARNER_AMBIENT", "0.8"),
+    ("DARNER_AMBIENT_SPECULAR", "1"),
     ("DARNER_AMBIENT_AIR", ""),
 ];
 
