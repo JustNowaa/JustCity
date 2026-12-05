@@ -4,6 +4,8 @@
 # %LOCALAPPDATA%\darner. They are AMD's, under AMD's licence (saved beside them: read it); this repository does
 # not carry them, so each person gets them from AMD directly. Each file is checked against the SHA-256 of the
 # copy this fork was tested with, and the game loads them only with AMD's valid signature.
+# With them comes the PC upscaler FSR 4 needs (about 55 MB more): no copy of it was tested here, so it is kept
+# only with a valid signature of AMD's (Windows checks it), and FSR 3 does not wait for it.
 param(
     [string]$Tag = 'v2.4.0',
     [string]$To = ''
@@ -48,6 +50,24 @@ foreach ($name in $files.Keys) {
     $len = (Get-Item $to).Length
     Write-Host ("  {0}  {1}" -f $name, $(if ($len -ge 1MB) { '{0:N1} MB' -f ($len / 1MB) } else { '{0:N0} KB' -f ($len / 1KB) }))
 }
+# FSR 4's upscaler: AMD's signature in place of a hash.
+$upscaler = 'amd_fidelityfx_upscaler_dx12.dll'
+$to = Join-Path $bin $upscaler
+try {
+    if (Test-Path $to) {
+        Write-Host "  $upscaler already there"
+    } else {
+        Write-Host "  $upscaler (FSR 4, about 55 MB) ..."
+        $part = Get-File "$base/signedbin/$upscaler" $to
+        $sign = Get-AuthenticodeSignature -LiteralPath $part
+        if ($sign.Status -ne 'Valid' -or $sign.SignerCertificate.Subject -notmatch 'Advanced Micro Devices') {
+            Remove-Item $part -Force
+            throw "it has no valid signature of AMD's ($($sign.Status)); not kept"
+        }
+        Move-Item $part $to -Force
+        Write-Host ("  {0}  {1:N1} MB" -f $upscaler, ((Get-Item $to).Length / 1MB))
+    }
+} catch { Write-Host "  (FSR 4's upscaler could not be fetched: $($_.Exception.Message). FSR 3 works without it.)" }
 try {
     $lic = Get-File "$base/docs/license.md" (Join-Path $bin 'amd-fidelityfx-license.md')
     Move-Item $lic (Join-Path $bin 'amd-fidelityfx-license.md') -Force

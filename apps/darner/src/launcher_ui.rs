@@ -308,8 +308,8 @@ fn fsr_note(menu: &[(String, String)], fsr: (bool, bool)) -> Option<&'static str
             "FSR 3 frame generation works with DLSS's upscaling: not with DLSS off. On a card without DLSS choose FSR 4.",
         )),
         ("fsr4", (_, false)) => Some(t(
-            "FSR 4 seçili ama AMD'nin dosyaları eksik: amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll ve amd_fidelityfx_upscaler_dx12.dll, JustCity.exe'nin yanındaki fidelityfx klasöründe olmalı (AMD FidelityFX SDK).",
-            "FSR 4 is chosen but AMD's files are missing: amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll and amd_fidelityfx_upscaler_dx12.dll belong in the fidelityfx folder beside JustCity.exe (AMD FidelityFX SDK).",
+            "FSR 4 seçili ama AMD'nin dosyaları bu bilgisayarda eksik: JustCity get-fsr komutu hepsini AMD'nin GitHub'ından indirir (85 MB). İnmeden FSR 4 çalışmaz.",
+            "FSR 4 is chosen but AMD's files are missing on this PC: the command JustCity get-fsr fetches them all from AMD's GitHub (85 MB). Without them FSR 4 stays off.",
         )),
         _ => None,
     }
