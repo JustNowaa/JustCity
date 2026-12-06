@@ -63,6 +63,21 @@ const PER_PAGE: usize = 9;
 /// The first page: what is changed most.
 const GENERAL: &[Own] = &[
     Own {
+        var: crate::play::DETAIL,
+        label: "Ayrıntı düzeyi",
+        values: &[
+            ("", "Otomatik (karta göre)"),
+            ("performance", "Performans (en çok FPS)"),
+            ("balanced", "Dengeli"),
+            ("quality", "Kalite (tam ayrıntı)"),
+            ("highest", "En yüksek görüntü (8 GB+ kart)"),
+        ],
+        about: (
+            "Uzak ayrıntı, gölgeler, bitki örtüsü ve doku kalitesi. Performans: hepsi en düşükte (6 GB kartlar için). Dengeli: uzak ayrıntı ve gölgeler açılır, dokular tam. Kalite: oyunun kendi ayrıntısı, 32 GB bellekte Series X görüntüsü. En yüksek görüntü: hız için kısılan her şey açılır (Series X görüntüsü, tam dokular, donanım ışın izleme, oyunun kendi ışığı ve su ışığı); çok ekran kartı belleği ister, FPS düşer. Otomatik: 7 GB altı kart Performans, 11 GB altı Dengeli, üstü Kalite. Bir düzey seçince ilgili satırlar ona göre yazılır; sonra elle değiştirdiğin satır geçerli olur.",
+            "Distant detail, shadows, foliage and texture quality. Performance: all at their lowest (for 6 GB cards). Balanced: distant detail and shadows up, whole textures. Quality: the game's own detail, the Series X picture with 32 GB of memory. Highest picture: everything held back for speed comes on (the Series X picture, whole textures, hardware ray tracing, the game's own light and water light); it takes much video memory and frame rate. Automatic: Performance under 7 GB, Balanced under 11 GB, Quality above. Choosing a level writes the rows it is about; a row you change by hand afterwards holds.",
+        ),
+    },
+    Own {
         var: CONSOLE,
         label: "Grafik profili",
         values: &[("series-s", "Hızlı (Series S)"), ("series-x", "Kaliteli (Series X)")],
@@ -118,6 +133,24 @@ const GENERAL: &[Own] = &[
         ),
     },
     Own {
+        var: "DARNER_TRAFFIC_DENSITY",
+        label: "Trafik yoğunluğu",
+        values: &[("", "Oyunun kendi"), ("50", "%50"), ("25", "%25"), ("0", "Yok")],
+        about: (
+            "Yoldaki ve park hâlindeki araçların sayısı. Düşük: daha az çizim, daha çok FPS. Oyun açılırken uygulanır; oyun içinde F1 > Hileler sayfasından o oturum için değiştirilir.",
+            "How many vehicles drive and stand parked. Lower: fewer draws, more FPS. Applied as the game starts; the F1 Cheats page changes it for the session.",
+        ),
+    },
+    Own {
+        var: "DARNER_PED_DENSITY",
+        label: "Yaya yoğunluğu",
+        values: &[("", "Oyunun kendi"), ("50", "%50"), ("25", "%25"), ("0", "Yok")],
+        about: (
+            "Sokaktaki insanların sayısı. Düşük: daha az çizim, daha çok FPS. Oyun açılırken uygulanır; oyun içinde F1 > Hileler sayfasından o oturum için değiştirilir.",
+            "How many people are in the streets. Lower: fewer draws, more FPS. Applied as the game starts; the F1 Cheats page changes it for the session.",
+        ),
+    },
+    Own {
         var: "DARNER_TEXTURE_QUALITY",
         label: "Doku kalitesi",
         values: &[("", "Tam"), ("high", "Yüksek"), ("medium", "Orta"), ("half", "Yarım"), ("low", "Düşük (en az bellek)")],
@@ -150,6 +183,128 @@ const GENERAL: &[Own] = &[
             "The Vice mod in the mods folder (ViceHook, ViceMenu, NowaTune). Off: the files stay, the game starts without loading them.",
         ),
     },
+];
+
+/// The textures page (JustCity): how textures are loaded and what a waiting one shows. The
+/// "Texture loading" row is after VIctory's launcher (Foxhound,
+/// `launcher/Launcher.cs`, GPL-3.0: its `textures` option); the others are this
+/// fork's switches of 2026-12-05. An empty value leaves the layer's own default.
+const TEXTURES: &[Own] = &[
+    Own {
+        var: "DARNER_TITLE_MIP_BIAS",
+        label: "Doku keskinliği (deneysel)",
+        values: &[("", "Oyunun kendi"), ("-0.5", "Keskin (-0.5)"), ("-1", "Çok keskin (-1)"), ("0.5", "Yumuşak (+0.5)")],
+        about: (
+            "Oyunun kendi doku seviye kaydırması. Keskin: dokular daha net görünür ve oyun ince seviyeleri daha uzaktan getirir; daha çok bellek ister, uzakta kıpırtı yapabilir. Deneysel: açılışta sorun olursa Oyunun kendi'ne dön.",
+            "The game's own texture level bias. Sharp: textures look crisper and the game streams fine levels from farther; needs more memory and can shimmer far away. Experimental: back to the game's own if a start goes wrong.",
+        ),
+    },
+    Own {
+        var: "DARNER_LEVELS_ON_DEMAND",
+        label: "Doku yükleme",
+        values: &[("0", "Tüm ayrıntı (önerilen)"), ("1", "İstendikçe (az bellek, bulanık)")],
+        about: (
+            "Tüm ayrıntı: her dokunun bütün katmanları yüklenir. İstendikçe: katmanlar gerektikçe yüklenir; daha az bellek, ama dolu kartta dokular bulanık ya da eksik kalabilir.",
+            "All detail: every level of a texture is loaded. On demand: levels are loaded as they are needed; less memory, but on a full card textures can stay blurry or missing.",
+        ),
+    },
+    Own {
+        var: "DARNER_TEXTURE_LOOK_MS",
+        label: "Bekleyen dokuya bakma sıklığı",
+        values: &[("", "350 ms (önerilen)"), ("150", "150 ms (daha sık)"), ("1000", "1 saniye"), ("0", "Eski davranış")],
+        about: (
+            "Oyunun henüz diskten getirmediği bir dokuya ne sıklıkla yeniden bakılacağı. Sık: hızlı sürüşte dokular daha çabuk netleşir, işlemciye biraz yük biner. Eski davranış: 256 kareye kadar bekler.",
+            "How often a texture the game has not streamed in yet is looked at again. Often: textures sharpen sooner at speed, for a little processor time. As before: waits up to 256 frames.",
+        ),
+    },
+    Own {
+        var: "DARNER_TEXSPK_PASS_MS",
+        label: "Kare başına doku süresi",
+        values: &[("16", "16 ms (önerilen)"), ("4", "4 ms (daha çok FPS)"), ("8", "8 ms"), ("12", "12 ms"), ("20", "20 ms (dokular önce)")],
+        about: (
+            "Her karede doku yüklemeye ayrılan en uzun süre. Yüksek: dokular daha çabuk gelir, yeni bölgelerde FPS düşer.",
+            "The most time a frame spends loading textures. More: textures come sooner, and the frame rate drops in new areas.",
+        ),
+    },
+    Own {
+        var: "DARNER_CATCHUP_PARKED",
+        label: "Dolu kartta hızlı yetişme",
+        values: &[("", "Açık"), ("0", "Kapalı")],
+        about: (
+            "Çok doku sırada beklerken kart dolu olsa da doku süresi üç katına çıkar (dokular bilgisayar belleğine alınır). Kapalı: hızlı sürüşte daha çok FPS, daha geç dokular.",
+            "With many textures waiting the texture time is tripled on a full card too (textures go to the PC's memory). Off: more FPS at speed, later textures.",
+        ),
+    },
+    Own {
+        var: "DARNER_PRIOR_LEVELS",
+        label: "Beklerken eski doku",
+        values: &[("", "Açık"), ("0", "Kapalı")],
+        about: (
+            "Bir dokunun yeni katmanları yüklenene kadar gri yerine eski kopyası gösterilir: ağaçlar ve yüzeyler kaybolup geri gelmez.",
+            "Until a texture's new levels are loaded its old copy is shown instead of gray: trees and surfaces do not vanish and come back.",
+        ),
+    },
+    Own {
+        var: "DARNER_PRIOR_MOVED",
+        label: "Taşınan dokuda eski doku",
+        values: &[("", "Kapalı"), ("1", "Açık (deneysel)")],
+        about: (
+            "Oyun bir dokuyu bellekte başka yere taşıdığında da eski kopyası gösterilir. Deneysel: yanlış doku görürseniz kapatın.",
+            "The old copy is shown also when the game moves a texture to another place in memory. Experimental: turn it off if wrong textures show.",
+        ),
+    },
+    Own {
+        var: "DARNER_LARP_MIPS",
+        label: "larp doku akışı (deneysel)",
+        values: &[("", "Kapalı"), ("1", "Açık (deneysel)")],
+        about: (
+            "larp'ın doku akışının ilk kademesi: oyun bir dokunun seviyelerini getirdiği anda bekleyen doku hemen yüklenir, taşınan dokunun eski kopyası yerinde kalır. Deneysel: sorun olursa kapatın.",
+            "Stage 1 of larp's texture streaming: the moment the game brings a texture's levels, the waiting texture is uploaded, and a moved texture's old copy stays. Experimental: turn it off on trouble.",
+        ),
+    },
+    // The rows below: the title's own streaming, patched at load
+    // (`darner_loader::{stream_pump, stream_limits, title_quality}`, after ReVIctory,
+    // GPL-3.0-or-later: its launcher's Stream and PC quality presets).
+    Own {
+        var: "DARNER_TITLE_PUMP_RETIRE",
+        label: "Oyunun doku akışı: biteni önce al",
+        values: &[("", "Açık (önerilen)"), ("0", "Kapalı")],
+        about: (
+            "Oyunun doku akışı, yeni iş vermeden önce biten okumaları alır: aynı sayfaya dokunan katmanlar iki kare yerine bir karede gelir. Açılışta sorun olursa kapatın.",
+            "The game's texture streaming takes finished reads before it issues more: levels that touch the same page come in one frame instead of two. Turn it off if the game fails to start.",
+        ),
+    },
+    Own {
+        var: "DARNER_TITLE_PUMP_POLL",
+        label: "Oyunun doku akışı: biteni sık yokla",
+        values: &[("", "Açık (önerilen)"), ("0", "Kapalı")],
+        about: (
+            "Oyunun okuma halkası her karede bizim kodumuzca da yoklanır: biten okumalar oyun yeni iş vermese de görülür, doku sırası takılmaz (ReVIctory'nin varsayılanı). Açılışta ya da sürüşte çökme olursa kapatın.",
+            "The game's ring of reads is polled by code of ours every frame too: finished reads are seen even when the game issues no new work, and the texture queue does not stall (ReVIctory's default). Turn it off if the game crashes at start or while driving.",
+        ),
+    },
+    Own {
+        var: "DARNER_TITLE_TEX_JOB_CAPS",
+        label: "Oyunun doku akışı: kare başına iş",
+        values: &[("4", "4 kat (önerilen)"), ("1", "Oyunun kendi sınırı"), ("2", "2 kat"), ("3", "3 kat")],
+        about: (
+            "Oyunun bir karede istediği doku katmanı sayısının sınırı (kendi sınırı: 1024 sayfa, 512 değişiklik, 128 yeni doku). Yüksek: hızlı sürüşte dokular daha çabuk gelir, kare başına daha çok yükleme işi olur.",
+            "The cap on the texture levels the game asks for in a frame (its own: 1,024 pages, 512 changes, 128 new textures). More: textures come sooner at speed, with more loading work a frame.",
+        ),
+    },
+    Own {
+        var: "DARNER_TITLE_STREAM_RING",
+        label: "Oyunun doku akışı: aynı anda okuma",
+        values: &[("32", "32 (önerilen)"), ("16", "16 (oyunun kendi)"), ("64", "64 (deneysel)")],
+        about: (
+            "Oyunun aynı anda yolda tutabildiği okuma grubu sayısı. Konsol için 16; hareket hâlinde hepsi dolar ve yeni dokular sıra bekler. 32 dokuların geç gelmesini azaltabilir. Deneysel: oyun açılmazsa 16'ya dönün.",
+            "How many batches of reads the game keeps in flight. 16 for the console; while moving all are busy and new textures wait. 32 may make textures less late. Experimental: go back to 16 if the game fails to start.",
+        ),
+    },
+    // No row for `DARNER_TITLE_QUALITY` (the switch stays): with ReVIctory's PC preset the title
+    // stopped at a breakpoint of its own in its init, 10 s after the start, as a Series S on
+    // an RTX 4050 6 GB (2026-12-05, three runs: title+0x2219650 under +0x4fac413, an
+    // allocation of 0x21c000 bytes; its Series S pools seem not to hold the PC levels).
 ];
 
 /// Added to the menu's frame generation page.
@@ -247,7 +402,12 @@ fn pages() -> Vec<Page> {
     };
     let menu = |s: &'static str| -> &'static str { if turkish { darner_hle::launcher_text(s).unwrap_or(s) } else { s } };
     let say = |s: &'static str| pretty(menu(s), turkish);
-    let mut pages = vec![Page { name: l("Genel").to_owned(), rows: GENERAL.iter().map(own).collect() }];
+    let mut pages = vec![
+        Page { name: l("Genel").to_owned(), rows: GENERAL.iter().map(own).collect() },
+        Page { name: l("Dokular").to_owned(), rows: TEXTURES.iter().map(own).collect() },
+        keys_page(&own),
+        saves_page(),
+    ];
     let rows = darner_hle::launcher_rows();
     for (page, name) in darner_hle::launcher_pages() {
         let mut of: Vec<Row> = rows
@@ -287,6 +447,13 @@ struct State {
     pages: Vec<Page>,
     page: usize,
     part: usize,
+    /// The keys page: the bindings file and its text as last read or written, the row
+    /// waiting for a key, the defaults row clicked once, and what the last change did.
+    keys_file: PathBuf,
+    keys_text: String,
+    listening: Option<String>,
+    armed: bool,
+    note: Option<String>,
     /// AMD's files for FSR 3 frame generation are on this PC, and the upscaler FSR 4 needs
     /// with them ([`crate::play::fsr_files`]).
     fsr: (bool, bool),
@@ -312,6 +479,405 @@ fn fsr_note(menu: &[(String, String)], fsr: (bool, bool)) -> Option<&'static str
             "FSR 4 is chosen but AMD's files are missing on this PC: the button \"Download FSR files\" on the right fetches them all from AMD's GitHub (85 MB). Without them FSR 4 stays off.",
         )),
         _ => None,
+    }
+}
+
+/// JustCity: the keys page ("Tuşlar"). The mouse and keyboard bindings the game reads
+/// (`bindings.ini` beside the settings; `darner-hle`'s `mnk`), changed here as F1's KEY
+/// BINDINGS changes them in the game: a row's keys become the one pressed, written at once
+/// in the file's own form. Pure text work here; the window listens for the key.
+mod keys {
+    /// A row of the page: `BIND:` and the name the file has.
+    pub(super) const PREFIX: &str = "BIND:";
+    pub(super) const SENSITIVITY: &str = "Sensitivity";
+    /// The row that writes the default file.
+    pub(super) const RESET: &str = "@reset";
+    /// The name in the file, and on the row (Turkish; `lang.rs` has the English).
+    pub(super) const ROWS: [(&str, &str); 20] = [
+        ("MoveUp", "İleri git"),
+        ("MoveDown", "Geri git"),
+        ("MoveLeft", "Sola git"),
+        ("MoveRight", "Sağa git"),
+        ("RT", "Ateş et / gaz (RT)"),
+        ("LT", "Nişan al / fren (LT)"),
+        ("A", "Onayla (A)"),
+        ("B", "Geri (B)"),
+        ("X", "X düğmesi"),
+        ("Y", "Araca bin / in (Y)"),
+        ("LB", "LB düğmesi"),
+        ("RB", "RB düğmesi"),
+        ("LS", "Sol çubuk tıklaması (LS)"),
+        ("RS", "Sağ çubuk tıklaması (RS)"),
+        ("Menu", "Menü düğmesi"),
+        ("View", "Görünüm düğmesi (View)"),
+        ("DpadUp", "Yön tuşu yukarı"),
+        ("DpadDown", "Yön tuşu aşağı"),
+        ("DpadLeft", "Yön tuşu sol"),
+        ("DpadRight", "Yön tuşu sağ"),
+    ];
+
+    /// A key as the bindings file names it (what the input module reads): as F1's KEY
+    /// BINDINGS writes it, and the wheel's two pseudo keys by their names.
+    pub(super) fn name(vk: u8) -> String {
+        match vk {
+            b'A'..=b'Z' | b'0'..=b'9' => (vk as char).to_string(),
+            1 => "Mouse1".into(),
+            2 => "Mouse2".into(),
+            4 => "Mouse3".into(),
+            5 => "Mouse4".into(),
+            6 => "Mouse5".into(),
+            0x0E => "WheelUp".into(),
+            0x0F => "WheelDown".into(),
+            8 => "Backspace".into(),
+            9 => "Tab".into(),
+            13 => "Enter".into(),
+            16 => "Shift".into(),
+            17 => "Ctrl".into(),
+            18 => "Alt".into(),
+            32 => "Space".into(),
+            37 => "Left".into(),
+            38 => "Up".into(),
+            39 => "Right".into(),
+            40 => "Down".into(),
+            _ => format!("0x{vk:02X}"),
+        }
+    }
+
+    /// A key of the file as the window says it: the file's own word, or for a code a name
+    /// where the key has a common one.
+    pub(super) fn said(key: &str) -> String {
+        let code = key.strip_prefix("0x").or_else(|| key.strip_prefix("0X")).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match code {
+            Some(vk @ 0x70..=0x7B) => format!("F{}", vk - 0x6F),
+            Some(vk @ 0x60..=0x69) => format!("Num {}", vk - 0x60),
+            Some(0x14) => "Caps Lock".into(),
+            Some(0x1B) => "Esc".into(),
+            Some(0x2D) => "Insert".into(),
+            Some(0x2E) => "Delete".into(),
+            Some(0x24) => "Home".into(),
+            Some(0x23) => "End".into(),
+            Some(0x21) => "Page Up".into(),
+            Some(0x22) => "Page Down".into(),
+            Some(0xA0) => "Sol Shift".into(),
+            Some(0xA1) => "Sağ Shift".into(),
+            Some(0xA2) => "Sol Ctrl".into(),
+            Some(0xA3) => "Sağ Ctrl".into(),
+            Some(0xA4) => "Sol Alt".into(),
+            Some(0xA5) => "Sağ Alt".into(),
+            _ => key.to_owned(),
+        }
+    }
+
+    /// The value of a `name = value` line (case aside), comments cut.
+    fn setting<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        let (k, v) = line.split('#').next()?.split_once('=')?;
+        k.trim().eq_ignore_ascii_case(name).then_some(v)
+    }
+
+    /// What the file sets `name` to ("" if nothing).
+    pub(super) fn value(text: &str, name: &str) -> String {
+        text.lines().find_map(|l| setting(l, name)).map(|v| v.trim().to_owned()).unwrap_or_default()
+    }
+
+    /// The keys the file binds to `name`, over all its lines.
+    pub(super) fn keys_of(text: &str, name: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|l| setting(l, name))
+            .flat_map(|v| v.split(','))
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .collect()
+    }
+
+    fn end_of(text: &str) -> &'static str {
+        if text.contains("\r\n") { "\r\n" } else { "\n" }
+    }
+
+    /// `name` set to `value`: its first line replaced, others of it dropped, a new line at
+    /// the end when it had none.
+    pub(super) fn with(text: &str, name: &str, value: &str) -> String {
+        let end = end_of(text);
+        let mut out: Vec<String> = Vec::new();
+        let mut done = false;
+        for line in text.lines() {
+            if setting(line, name).is_some() {
+                if !done {
+                    out.push(format!("{name} = {value}"));
+                    done = true;
+                }
+                continue;
+            }
+            out.push(line.to_owned());
+        }
+        if !done {
+            out.push(format!("{name} = {value}"));
+        }
+        out.join(end) + end
+    }
+
+    /// The file without a line for `name`: bound to nothing. (A line with no key after the
+    /// `=` does not read, and the game then turns mouse and keyboard off.)
+    pub(super) fn without(text: &str, name: &str) -> String {
+        let end = end_of(text);
+        text.lines().filter(|l| setting(l, name).is_none()).collect::<Vec<_>>().join(end) + end
+    }
+
+    /// `key` bound to the row `name`, alone. A row that had the key loses it; left with no
+    /// key, it takes the one `name` had (the two rows swap), or none when `name` had none.
+    /// The new text, and the label of the first row the key was taken from.
+    pub(super) fn bound(text: &str, name: &str, key: &str) -> (String, Option<&'static str>) {
+        let same = |a: &str| a.eq_ignore_ascii_case(key);
+        let mut mine = keys_of(text, name).into_iter().find(|k| !same(k));
+        let mut out = with(text, name, key);
+        let mut from = None;
+        for (other, label) in ROWS {
+            if other.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let theirs = keys_of(&out, other);
+            if !theirs.iter().any(|k| same(k)) {
+                continue;
+            }
+            let mut rest: Vec<String> = theirs.into_iter().filter(|k| !same(k)).collect();
+            if rest.is_empty()
+                && let Some(mine) = mine.take()
+            {
+                rest.push(mine);
+            }
+            out = if rest.is_empty() { without(&out, other) } else { with(&out, other, &rest.join(", ")) };
+            from.get_or_insert(label);
+        }
+        (out, from)
+    }
+
+    /// The sensitivity a step up or down (0.015 each, as F1 steps it): the new text.
+    pub(super) fn sensitivity(text: &str, steps: isize) -> String {
+        let now = value(text, SENSITIVITY).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.135);
+        with(text, SENSITIVITY, &format!("{:.3}", (now + 0.015 * steps as f32).clamp(0.015, 1.5)))
+    }
+}
+
+/// A key or mouse button is waited for, for the row [`State::listening`] names: the window's
+/// procedure hands the next one to [`heard`] instead of acting on it.
+static LISTENING: AtomicBool = AtomicBool::new(false);
+/// The left button went down as the key bound: its release is not a click.
+static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
+
+/// The keys page's rows: the bindings, the sensitivity, the defaults, the pad's pictures.
+fn keys_page(own: &dyn Fn(&Own) -> Row) -> Page {
+    let (l, t) = (crate::lang::l, crate::lang::t);
+    let about = t(
+        "Kutuya tıkla, sonra yeni tuşa ya da fare düğmesine bas (tekerlek de olur); Esc vazgeçer. Tuş başka bir satırdaysa iki satır yer değiştirir. Fare ve klavye açıkken geçerlidir (Kontroller sayfası) ve oyunun bir sonraki açılışında kullanılır. Oyundaki tuş ipuçları da buna uyar.",
+        "Click the box, then press the new key or mouse button (the wheel too); Esc cancels. If the key is on another row the two rows swap. Used while mouse and keyboard is on (the Controls page), from the game's next start. The key prompts in the game follow it.",
+    );
+    let row = |name: &str, label: &str, about: &str| Row {
+        var: format!("{}{name}", keys::PREFIX),
+        label: l(label).to_owned(),
+        values: Vec::new(),
+        about: about.to_owned(),
+    };
+    let mut rows: Vec<Row> = keys::ROWS.iter().map(|(name, label)| row(name, label, about)).collect();
+    rows.push(row(
+        keys::SENSITIVITY,
+        "Fare hassasiyeti",
+        t(
+            "Farenin bakışı ne kadar çevirdiği. Oklarla 0,015'lik adımlarla değişir (0,015 ile 1,5 arası).",
+            "How far the mouse turns the view. The arrows change it in steps of 0.015 (0.015 to 1.5).",
+        ),
+    ));
+    rows.push(row(
+        keys::RESET,
+        "Varsayılan tuşlar",
+        t(
+            "Bütün tuşları ve hassasiyeti JustCity'nin varsayılanına döndürür. İki kere tıklaman gerekir.",
+            "Puts every key and the sensitivity back to JustCity's defaults. It takes two clicks.",
+        ),
+    ));
+    rows.push(own(&PAD_GLYPHS));
+    Page { name: l("Tuşlar").to_owned(), rows }
+}
+
+/// The pictures of a gamepad's buttons in the game's prompts (`apps/darner/src/run.rs`,
+/// `darner_game::prompts::use_playstation_shapes`).
+const PAD_GLYPHS: Own = Own {
+    var: "DARNER_PAD_GLYPHS",
+    label: "Kumanda simgeleri",
+    values: &[("", "Xbox (oyunun kendi)"), ("dualsense", "DualSense (PlayStation)")],
+    about: (
+        "Oyundaki düğme ipuçlarının resimleri. DualSense: A, B, X, Y yerine çarpı, daire, kare, üçgen; LB/RB/LT/RT yerine L1/R1/L2/R2; çubuk tıklamaları L3/R3. Çubuklar ve yön tuşları oyunun kendi resminde kalır. Fare ve klavye açıkken tuş ipuçları gösterilir, bu ayar etkisizdir. Deneysel: oyunda henüz denenmedi.",
+        "The pictures of the button prompts in the game. DualSense: a cross, circle, square and triangle for A, B, X, Y; L1/R1/L2/R2 for LB/RB/LT/RT; L3/R3 for the stick clicks. The sticks and the d-pad keep the game's pictures. With mouse and keyboard on the key prompts are shown and this does nothing. Experimental: not tried in the game yet.",
+    ),
+};
+
+/// The rows of the saves page are named with this and what they do ([`SAVE_ROWS`]).
+const SAVE_PREFIX: &str = "save:";
+/// The saves page: what each row does, its name and what its box says.
+const SAVE_ROWS: [(&str, &str, &str); 3] = [
+    ("import", "Kayıt aktar", "Klasör ya da zip seç…"),
+    ("open", "Kayıt klasörü", "Klasörü aç"),
+    ("backups", "Kayıt yedekleri", "Yedekleri aç"),
+];
+
+/// The saves page: a save brought over from another install ([`crate::save_import`]), and
+/// the folders of the save and of its backups.
+fn saves_page() -> Page {
+    let (l, t) = (crate::lang::l, crate::lang::t);
+    let about = [
+        t(
+            "Oyunun kaydını başka bir kurulumdan getirir. Tıkla ve kaydın olduğu yeri seç: diğer kurulumun klasörü (içindeki data ya da saves klasörü de olur; kaydı aynı düzende tutan başka bir katmanınki de), ya da F1 menüsündeki EXPORT SAVE ile alınmış zip. Buradaki kaydın önce yedeklenir (zip), oyun ayarların aynı kalır. Oyun kapalıyken yap.",
+            "Brings the game's save over from another install. Click and pick where the save is: the other install's folder (its data or saves folder too; another layer's that keeps saves the same way as well), or a zip the F1 menu's EXPORT SAVE wrote. The save here is backed up first (a zip) and your game settings are kept. Do it while the game is closed.",
+        ),
+        t("Oyunun kayıtlarının bu bilgisayarda durduğu klasörü açar.", "Opens the folder the game's saves are kept in on this PC."),
+        t(
+            "Aktarmadan önce alınan yedeklerin klasörünü açar. Bir yedeğe dönmek için \"Kayıt aktar\" ile o zip dosyasını seç.",
+            "Opens the folder of the backups made before an import. To go back to one, pick its zip with \"Import save\".",
+        ),
+    ];
+    let rows = SAVE_ROWS
+        .iter()
+        .zip(about)
+        .map(|((name, label, _), about)| Row { var: format!("{SAVE_PREFIX}{name}"), label: l(label).to_owned(), values: Vec::new(), about: about.to_owned() })
+        .collect();
+    Page { name: l("Kayıtlar").to_owned(), rows }
+}
+
+/// What a row of the saves page says in its box.
+fn save_shown(name: &str) -> String {
+    let said = SAVE_ROWS.iter().find(|(row, _, _)| *row == name).map_or("", |(_, _, said)| *said);
+    crate::lang::l(said).to_owned()
+}
+
+/// What the row on screen does when it is one of the saves page.
+fn save_row(row: usize) -> Option<String> {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let name = on_screen(state.as_ref()?).0.get(row)?.var.strip_prefix(SAVE_PREFIX)?.to_owned();
+    Some(name)
+}
+
+/// A click on a row of the saves page. `owner`: the window, for the dialog. (The window's
+/// state is not held while the dialog is up: the window is painted behind it.)
+fn save_click(name: &str, owner: usize) {
+    let t = crate::lang::t;
+    let note = match (crate::save_import::data(), name) {
+        (None, _) => Some(t("Kayıt klasörü bulunamadı.", "The save folder was not found.").to_owned()),
+        (Some(data), "import") => {
+            crate::save_import::pick(owner).map(|picked| crate::save_import::said(&crate::save_import::import(&data, &picked), &data))
+        }
+        (Some(data), "open") => (!crate::save_import::open(&data.join(crate::save_import::SAVES))).then(|| {
+            t(
+                "Henüz kayıt yok: oyun bir kere kaydedince ya da bir kayıt aktarınca klasör oluşur.",
+                "No save yet: the folder is made once the game saves or a save is imported.",
+            )
+            .to_owned()
+        }),
+        (Some(data), _) => (!crate::save_import::open(&data.join(crate::save_import::BACKUPS)))
+            .then(|| t("Henüz yedek yok: yedek, bir kayıt aktarılırken alınır.", "No backup yet: one is made when a save is imported.").to_owned()),
+    };
+    if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        stop_listening(state);
+        state.note = note;
+    }
+}
+
+/// What a row of the keys page shows in its box.
+fn keys_shown(state: &State, name: &str) -> String {
+    let l = crate::lang::l;
+    if state.listening.as_deref() == Some(name) {
+        return l("Bir tuşa bas…  (Esc: vazgeç)").to_owned();
+    }
+    match name {
+        keys::SENSITIVITY => match keys::value(&state.keys_text, name) {
+            v if v.is_empty() => "0.135".to_owned(),
+            v => v,
+        },
+        keys::RESET if state.armed => l("Emin misin? Tekrar tıkla").to_owned(),
+        keys::RESET => l("Varsayılana dön").to_owned(),
+        _ => {
+            let bound: Vec<String> = keys::keys_of(&state.keys_text, name).iter().map(|k| keys::said(k)).collect();
+            if bound.is_empty() { l("atanmamış").to_owned() } else { bound.join(", ") }
+        }
+    }
+}
+
+/// Writes the bindings; what the page shows changes only once the file took it.
+fn save_keys(state: &mut State, text: String) {
+    state.failed = std::fs::write(&state.keys_file, &text).is_err();
+    if !state.failed {
+        state.keys_text = text;
+    }
+}
+
+/// Ends a wait for a key with the row as it was, and what a click had begun.
+fn stop_listening(state: &mut State) {
+    state.listening = None;
+    state.armed = false;
+    state.note = None;
+    LISTENING.store(false, Ordering::Relaxed);
+}
+
+/// Esc, or the window no longer in front, while a key was waited for.
+fn cancel_listening() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match state.as_mut() {
+        Some(state) => stop_listening(state),
+        None => LISTENING.store(false, Ordering::Relaxed),
+    }
+}
+
+/// A click on a row of the keys page: the sensitivity steps, the defaults ask once more and
+/// are then written, a binding waits for its key.
+fn keys_step(state: &mut State, name: &str, steps: isize) {
+    state.note = None;
+    match name {
+        keys::SENSITIVITY => {
+            state.armed = false;
+            let text = keys::sensitivity(&state.keys_text, steps);
+            save_keys(state, text);
+        }
+        keys::RESET if state.armed => {
+            state.armed = false;
+            save_keys(state, crate::play::MNK_BINDINGS.to_owned());
+            if !state.failed {
+                state.note = Some(crate::lang::l("Tuşlar varsayılana döndü.").to_owned());
+            }
+        }
+        keys::RESET => state.armed = true,
+        _ => {
+            state.armed = false;
+            state.listening = Some(name.to_owned());
+            LISTENING.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The key or mouse button (a virtual key; 0x0E and 0x0F: the wheel up and down) pressed
+/// while a row waited: bound to it and written.
+fn heard(vk: u8) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    LISTENING.store(false, Ordering::Relaxed);
+    let Some(state) = state.as_mut() else { return };
+    let Some(name) = state.listening.take() else { return };
+    let t = crate::lang::t;
+    if matches!(vk, 0 | 0xFF) {
+        return;
+    }
+    // F1 opens the settings in the game, whatever is bound to it.
+    if vk == 0x70 {
+        state.note = Some(t("F1 oyun içi menünün tuşu: başka bir tuş seç.", "F1 opens the menu in the game: choose another key.").to_owned());
+        return;
+    }
+    let key = keys::name(vk);
+    let (text, from) = keys::bound(&state.keys_text, &name, &key);
+    save_keys(state, text);
+    if !state.failed
+        && let Some(label) = from
+    {
+        let (key, label) = (keys::said(&key), crate::lang::l(label));
+        state.note = Some(if crate::lang::turkish() {
+            format!("{key} daha önce \"{label}\" satırındaydı: o satırdan alındı (satır boş kaldıysa iki satır yer değiştirdi).")
+        } else {
+            format!("{key} was on \"{label}\": taken from that row (the two rows swapped if it was left empty).")
+        });
     }
 }
 
@@ -373,6 +939,32 @@ fn changes(menu: &[(String, String)], var: &str, value: &str) -> Vec<(String, St
         out.extend(darner_hle::launcher_preset(value).iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
         return out;
     }
+    if var == crate::play::DETAIL {
+        // The level's rows, written out: a line saved before (the F1 menu saves every row)
+        // would win over the level otherwise, as a `DARNER_TEXTURE_QUALITY=medium` left in a
+        // file kept textures a level down at "balanced" (2026-12-05).
+        let rows: &[(&str, &str)] = match value {
+            "performance" => &[("DARNER_TEXTURE_QUALITY", "medium")],
+            "balanced" | "quality" => &[("DARNER_TEXTURE_QUALITY", "")],
+            // What another layer on the same game shows by default and this one held back
+            // for speed: the console profile, whole textures, ray tracing on the card and
+            // the title's own light for the estimate that stood in for it.
+            "highest" => &[
+                ("DARNER_TEXTURE_QUALITY", ""),
+                (CONSOLE, "series-x"),
+                (RES, "1080to1440"),
+                (DLSS, "quality"),
+                ("DARNER_MENU_RT", "hardware"),
+                ("DARNER_PROBE_NEUTRAL", "0"),
+                ("DARNER_SHADOW_LIFT", "0"),
+                ("DARNER_WATER_LIGHT", "1"),
+                (PRESET, "custom"),
+            ],
+            _ => &[],
+        };
+        out.extend(rows.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+        return out;
+    }
     if PRESET_ROWS.contains(&var) {
         out.push((PRESET.to_owned(), "custom".to_owned()));
     }
@@ -425,6 +1017,15 @@ fn step(row: usize, steps: isize) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else { return };
     let Some(row) = on_screen(state).0.get(row).cloned() else { return };
+    if let Some(name) = row.var.strip_prefix(keys::PREFIX) {
+        keys_step(state, name, steps);
+        return;
+    }
+    // (The saves page's rows are clicked, not stepped: `save_click`.)
+    if row.var.starts_with(SAVE_PREFIX) {
+        return;
+    }
+    (state.armed, state.note) = (false, None);
     let value = stepped(&row, saved(&state.menu, &row.var), steps);
     let lines = changes(&state.menu, &row.var, &value);
     let pairs: Vec<(&str, &str)> = lines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -437,6 +1038,7 @@ fn step(row: usize, steps: isize) {
 fn turn_page(steps: isize, around: bool) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else { return };
+    stop_listening(state);
     let (_, part, parts) = on_screen(state);
     let to = part as isize + steps;
     state.part = if around { to.rem_euclid(parts as isize) } else { to.clamp(0, parts as isize - 1) } as usize;
@@ -446,6 +1048,7 @@ fn turn_page(steps: isize, around: bool) {
 fn choose_tab(tab: usize) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else { return };
+    stop_listening(state);
     if tab < state.pages.len() {
         (state.page, state.part) = (tab, 0);
     }
@@ -534,6 +1137,13 @@ fn prepared_lines(prepared: Prepared, warn: bool, book: bool) -> (&'static str, 
     }
 }
 
+/// The game's card's own memory in MB and the PC's memory in GB (0: not known), for the
+/// detail level a start has by itself (`crate::play::base_menu`).
+pub(crate) fn card_and_ram() -> (u64, u64) {
+    let pc = pc::find();
+    (pc.vram_mb, pc.ram_gb)
+}
+
 /// The card, the processor and the memory of this PC, as far as they can be asked for.
 mod pc {
     use super::Pc;
@@ -606,7 +1216,21 @@ fn switch_language() {
 pub(crate) fn run() -> Choice {
     let Some(start) = crate::play::launcher_start() else { return Choice::Play };
     crate::lang::set(saved(&start.menu, "DARNER_LANG"));
+    // The bindings the game will read: the file beside the settings (`crate::play` names it
+    // at a start), or the one a `DARNER_MNK_BINDINGS` line names; not there yet, the defaults.
+    let keys_file = match saved(&start.menu, "DARNER_MNK_BINDINGS") {
+        "" => start.file.with_file_name("bindings.ini"),
+        named => PathBuf::from(named),
+    };
+    let keys_text = std::fs::read_to_string(&keys_file).unwrap_or_else(|_| crate::play::MNK_BINDINGS.to_owned());
+    LISTENING.store(false, Ordering::Relaxed);
+    SWALLOW_UP.store(false, Ordering::Relaxed);
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
+        keys_file,
+        keys_text,
+        listening: None,
+        armed: false,
+        note: None,
         file: start.file,
         menu: start.menu,
         book: start.book,
@@ -637,6 +1261,8 @@ mod window {
     use super::{
         ASKING, CHOICE, CONSOLE, DLSS, HOVER, Ordering, PER_PAGE, Prepared, SCALE, STATE, State, choose_tab, estimate, guess_lines, on_screen,
         fetch_fsr, fetch_label, fsr_note, prepared_lines, saved, short_name, shown_value, step, switch_language, turn_page,
+        LISTENING, SWALLOW_UP, cancel_listening, heard, keys, keys_shown,
+        SAVE_PREFIX, save_click, save_row, save_shown,
     };
     use crate::preload_ui::window::{
         BACK, DIM, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_VCENTER, EDGE, GREEN, GREEN_HOT, INK, SOFT, TRACK, VK_RETURN, WHITE, fill,
@@ -653,7 +1279,8 @@ mod window {
         AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClientRect, GetMessageW, GetSystemMetrics, IDC_ARROW, LoadCursorW, LoadIconW, MSG, PostQuitMessage, RegisterClassExW,
         SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
+        WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
     };
 
     const VK_ESCAPE: usize = 0x1B;
@@ -993,17 +1620,32 @@ mod window {
                 };
                 text(dc, &row.label, [ROWS_LEFT, at[1], VALUE.0 - 8, at[3]], size, 400, if unused { DIM } else { SOFT }, DT_LEFT | DT_VCENTER);
                 let over = (!asking && (10..40).contains(&hover) && usize::from(hover - 10) / 2 == i).then_some((hover - 10) % 2);
-                round(dc, at, 12, if over.is_some() { TRACK } else { CARD }, if over.is_some() { PINK } else { EDGE });
-                let shown = shown_value(row, &state.menu);
-                text(dc, &shown, at, 14, 600, if unused { DIM } else { WHITE }, DT_CENTER | DT_VCENTER);
-                let arrow = |side: u8| if over == Some(side) { ORANGE } else { DIM };
-                text(dc, "‹", [at[0] + 2, at[1], at[0] + 32, at[3] - 3], 20, 700, arrow(0), DT_CENTER | DT_VCENTER);
-                text(dc, "›", [at[2] - 32, at[1], at[2] - 2, at[3] - 3], 20, 700, arrow(1), DT_CENTER | DT_VCENTER);
+                // A row of the keys page: its keys, lit while it waits for one; a click
+                // anywhere in the box, so no arrows but on the sensitivity.
+                let bind = row.var.strip_prefix(keys::PREFIX);
+                let waits = bind.is_some() && bind == state.listening.as_deref();
+                let lit = over.is_some() || waits;
+                round(dc, at, 12, if lit { TRACK } else { CARD }, if lit { PINK } else { EDGE });
+                // A row of the saves page: what a click on its box does.
+                let act = row.var.strip_prefix(SAVE_PREFIX);
+                let shown = match (bind, act) {
+                    (Some(name), _) => keys_shown(state, name),
+                    (None, Some(name)) => save_shown(name),
+                    (None, None) => shown_value(row, &state.menu),
+                };
+                text(dc, &shown, at, 14, 600, if unused { DIM } else if waits { ORANGE } else { WHITE }, DT_CENTER | DT_VCENTER);
+                if act.is_none() && bind.is_none_or(|name| name == keys::SENSITIVITY) {
+                    let arrow = |side: u8| if over == Some(side) { ORANGE } else { DIM };
+                    text(dc, "‹", [at[0] + 2, at[1], at[0] + 32, at[3] - 3], 20, 700, arrow(0), DT_CENTER | DT_VCENTER);
+                    text(dc, "›", [at[2] - 32, at[1], at[2] - 2, at[3] - 3], 20, 700, arrow(1), DT_CENTER | DT_VCENTER);
+                }
             }
             // Under the rows: what the row under the pointer does.
             let pointed = (!asking && (10..40).contains(&hover)).then(|| rows.get(usize::from(hover - 10) / 2)).flatten();
             if state.failed {
                 para(dc, "Ayar kaydedilemedi: ayar dosyasına yazılamıyor.", ABOUT, 12, AMBER);
+            } else if let Some(note) = &state.note {
+                para(dc, note, ABOUT, 12, MINT);
             } else if let Some(row) = pointed.filter(|r| !r.about.is_empty()) {
                 para(dc, &row.about, ABOUT, 12, SOFT);
             } else if let Some(note) = fsr_note(&state.menu, state.fsr) {
@@ -1058,9 +1700,44 @@ mod window {
             HOVER.store(0, Ordering::Relaxed);
             redraw();
         };
+        // A row of the keys page waits for a key: the next key, mouse button or wheel notch
+        // is that key, and nothing else of the window answers it (Enter would start the game).
+        if LISTENING.load(Ordering::Relaxed) {
+            let key = match message {
+                WM_KEYDOWN | WM_SYSKEYDOWN if wparam == VK_ESCAPE => {
+                    cancel_listening();
+                    redraw();
+                    return 0;
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN => Some(u8::try_from(wparam).unwrap_or(0)),
+                WM_LBUTTONDOWN => {
+                    SWALLOW_UP.store(true, Ordering::Relaxed);
+                    Some(1)
+                }
+                WM_RBUTTONDOWN => Some(2),
+                WM_MBUTTONDOWN => Some(4),
+                // The high word: XBUTTON1 is Mouse4, XBUTTON2 Mouse5.
+                WM_XBUTTONDOWN => Some(if (wparam >> 16 & 0xFFFF) == 2 { 6 } else { 5 }),
+                WM_MOUSEWHEEL => Some(if ((wparam >> 16 & 0xFFFF) as i16) > 0 { 0x0E } else { 0x0F }),
+                WM_KILLFOCUS => {
+                    cancel_listening();
+                    redraw();
+                    None
+                }
+                _ => None,
+            };
+            if let Some(vk) = key {
+                heard(vk);
+                redraw();
+                return 0;
+            }
+        }
         unsafe {
             match message {
                 WM_ERASEBKGND => return 1,
+                // (A release with no press of ours before it is a click again.)
+                WM_LBUTTONDOWN => SWALLOW_UP.store(false, Ordering::Relaxed),
+                WM_LBUTTONUP if SWALLOW_UP.swap(false, Ordering::Relaxed) => return 0,
                 WM_PAINT => {
                     let mut ps: PAINTSTRUCT = std::mem::zeroed();
                     let dc = BeginPaint(hwnd, &mut ps);
@@ -1120,7 +1797,10 @@ mod window {
                         }
                         arrow => {
                             let arrow = usize::from(arrow - 10);
-                            step(arrow / 2, if arrow % 2 == 1 { 1 } else { -1 });
+                            match save_row(arrow / 2) {
+                                Some(name) => save_click(&name, hwnd as usize),
+                                None => step(arrow / 2, if arrow % 2 == 1 { 1 } else { -1 }),
+                            }
                             redraw();
                         }
                     }
@@ -1218,6 +1898,53 @@ mod tests {
 
     fn menu(lines: &[(&str, &str)]) -> Vec<(String, String)> {
         lines.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    /// The keys page writes the file's own form: one key replaces a row's, a key another
+    /// row had is taken from it (the rows swap when that leaves it empty), and no line is
+    /// ever left without a key, which the game's reader refuses.
+    #[test]
+    fn a_key_is_bound_alone_and_taken_from_the_row_that_had_it() {
+        let file = "# note
+Sensitivity = 0.135
+MoveUp = W
+A = Shift, Enter
+Y = F
+";
+        // a free key: only that row changes, comments and other rows as they were
+        let (out, from) = keys::bound(file, "MoveUp", "N");
+        assert_eq!(out, "# note
+Sensitivity = 0.135
+MoveUp = N
+A = Shift, Enter
+Y = F
+");
+        assert_eq!(from, None);
+        // the only key of another row: the two swap
+        let (out, from) = keys::bound(file, "MoveUp", "F");
+        assert_eq!((keys::keys_of(&out, "MoveUp"), keys::keys_of(&out, "Y")), (vec!["F".to_owned()], vec!["W".to_owned()]));
+        assert_eq!(from, Some("Araca bin / in (Y)"));
+        // one of two keys of another row: that row keeps its other key
+        let (out, _) = keys::bound(file, "Y", "enter");
+        assert_eq!((keys::keys_of(&out, "Y"), keys::keys_of(&out, "A")), (vec!["enter".to_owned()], vec!["Shift".to_owned()]));
+        // a row with no key takes another's only key: that row's line goes, none is left empty
+        let (out, _) = keys::bound(file, "X", "F");
+        assert!(keys::keys_of(&out, "Y").is_empty() && !out.contains("Y ="), "{out}");
+        assert!(out.lines().all(|l| l.starts_with('#') || !l.trim_end().ends_with('=')), "{out}");
+        // the row's own key again: nothing else moves
+        assert_eq!(keys::bound(file, "MoveUp", "W").0, file);
+        // names as the game's reader has them, and the sensitivity's steps
+        assert_eq!((keys::name(b'N'), keys::name(1), keys::name(0x0E), keys::name(0x71)), ("N".into(), "Mouse1".into(), "WheelUp".into(), "0x71".into()));
+        assert_eq!(keys::said("0x71"), "F2");
+        assert_eq!(keys::value(&keys::sensitivity(file, 1), keys::SENSITIVITY), "0.150");
+        assert_eq!(keys::value(&keys::sensitivity("", -100), keys::SENSITIVITY), "0.015");
+        // every row of the page is a name the default file binds
+        for (name, _) in keys::ROWS {
+            assert!(!keys::keys_of(crate::play::MNK_BINDINGS, name).is_empty(), "{name}");
+        }
+        let all = pages();
+        let page = all.iter().find(|p| p.rows.iter().any(|r| r.var == "BIND:MoveUp")).expect("the keys page");
+        assert_eq!(page.rows.len(), keys::ROWS.len() + 3);
     }
 
     #[test]

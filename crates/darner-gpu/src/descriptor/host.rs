@@ -239,6 +239,9 @@ pub(crate) struct HostHeap {
     /// the slot's lock. Empty in sampler heaps.
     stand: Vec<std::sync::atomic::AtomicU64>,
     stand_word: Vec<std::sync::atomic::AtomicU64>,
+    /// JustCity: the frame (plus one) a slot's stand-in was last looked at
+    /// in full ([`stand_look`]).
+    stand_frame: Vec<std::sync::atomic::AtomicU64>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -835,6 +838,24 @@ static SHORT: Mutex<(std::collections::BTreeSet<u64>, std::collections::BTreeMap
 /// Fillings in a row of one texture that got less than was mapped, after
 /// which its slots wait for the next notice of its memory.
 const SHORT_IN_A_ROW: u32 = 8;
+
+/// JustCity (`DARNER_LARP_MIPS=1`, `crate::texevents::swapped_in`): the starts of the
+/// textures the title swapped levels in for since the last texture pass, and since the
+/// start: events, slots found at their addresses, those of them still waiting and made
+/// due, events with no slot at the address.
+static ARRIVED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+static ARRIVED_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The most starts kept between two passes (a pass that does not come keeps no more).
+const ARRIVED_MOST: usize = 16_384;
+
+/// The title swapped levels in for the texture at `start` ([`ARRIVED`]).
+pub(crate) fn arrived(start: u64) {
+    ARRIVED_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut arrived = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
+    if arrived.len() < ARRIVED_MOST {
+        arrived.insert(start);
+    }
+}
 
 /// The placed texture at `start` was filled with less than was mapped.
 pub(crate) fn read_short(start: u64) {
@@ -3629,6 +3650,7 @@ impl HostHeap {
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             stand: (0..if sampler { 0 } else { count }).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             stand_word: (0..if sampler { 0 } else { count }).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            stand_frame: (0..if sampler { 0 } else { count }).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
@@ -4172,6 +4194,63 @@ impl HostHeap {
         slots.len()
     }
 
+    /// JustCity (`DARNER_LARP_MIPS=1`): makes the slots that wait for a texture at an
+    /// address the title swapped levels in for ([`arrived`]) due from the next frame on:
+    /// those still in the queue (not served whole yet). Returns how many.
+    pub(crate) fn texture_slots_arrived(&self, frame: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler {
+            return 0;
+        }
+        let starts = std::mem::take(&mut *ARRIVED.lock().unwrap_or_else(|e| e.into_inner()));
+        if starts.is_empty() {
+            return 0;
+        }
+        let mut none = 0u64;
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            starts
+                .iter()
+                .flat_map(|&start| {
+                    let at = placed.slots_at(start);
+                    none += u64::from(at.is_empty());
+                    at
+                })
+                .collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        let found = slots.len() as u64;
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut made = 0usize;
+        if !slots.is_empty() {
+            let mut textures = self.queue(super::queue_site::MADE_DUE);
+            for &slot in &slots {
+                if textures.contains(slot) {
+                    textures.changed(slot, frame, frame + 1);
+                    made += 1;
+                }
+            }
+        }
+        ARRIVED_COUNTS[1].fetch_add(found, Relaxed);
+        ARRIVED_COUNTS[2].fetch_add(made as u64, Relaxed);
+        ARRIVED_COUNTS[3].fetch_add(none, Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let said = SAID.load(Relaxed);
+        if now.saturating_sub(said) >= 10_000 && SAID.compare_exchange(said, now, Relaxed, Relaxed).is_ok() {
+            tracing::info!(
+                "larp mips, stage 1 (DARNER_LARP_MIPS=1), since the start: the title swapped levels in {} times; {} slots stood at their addresses, {} of them still waited and were made due at once; {} addresses had no slot; {} moves noted",
+                ARRIVED_COUNTS[0].load(Relaxed),
+                ARRIVED_COUNTS[1].load(Relaxed),
+                ARRIVED_COUNTS[2].load(Relaxed),
+                ARRIVED_COUNTS[3].load(Relaxed),
+                crate::texevents::moves()
+            );
+        }
+        made
+    }
+
     /// Makes the slots of the textures filled with less than was mapped
     /// ([`read_short`]) due from the next frame on. Returns how many.
     pub(crate) fn texture_slots_short(&self, frame: u64) -> usize {
@@ -4586,6 +4665,9 @@ impl HostHeap {
                 self.note_stand(index, key, Way::Tiny);
                 return Way::Tiny;
             }
+            if let Some(f) = self.stand_frame.get(index as usize) {
+                f.store(crate::frame::current() + 1, Ordering::Relaxed);
+            }
             return was;
         }
         if site == noneutral::Site::AtOnce {
@@ -4593,7 +4675,7 @@ impl HostHeap {
         }
         let mut tiny = None;
         let mut zero = None;
-        let way = if mode == 0 {
+        let mut way = if mode == 0 {
             // (As before: the neutral texture, or null where it has none.)
             Way::Neutral
         } else if class == Class::Target {
@@ -4628,6 +4710,14 @@ impl HostHeap {
                 },
             )
         };
+        // JustCity: before gray or zeros, the texture's own copy at the levels it had.
+        if matches!(way, Way::Neutral | Way::Zero)
+            && class == Class::Texture
+            && let Some(prior) = noneutral::prior_view(view, self.at(index))
+        {
+            tiny = Some(prior);
+            way = Way::Tiny;
+        }
         if way == Way::Kept {
             noneutral::count(site, class, way, Some(index), false);
             self.note_stand(index, key, way);
@@ -4677,6 +4767,9 @@ impl HostHeap {
         let (Some(stand), Some(word)) = (self.stand.get(index as usize), self.stand_word.get(index as usize)) else {
             return;
         };
+        if let Some(f) = self.stand_frame.get(index as usize) {
+            f.store(crate::frame::current() + 1, Ordering::Relaxed);
+        }
         stand.store(key, Ordering::Relaxed);
         word.store(noneutral::stand_word(self.raw_in(index).unwrap_or(0), way), Ordering::Relaxed);
     }
@@ -6596,6 +6689,22 @@ impl HostHeap {
             && let Some([_, i, generation]) = super::record_at(handle)
             && self.quick.get(index as usize).is_some_and(|k| {
                 k.load(Ordering::Acquire) == (u64::from(generation) << 32 | u64::from(i))
+            })
+            && let Some(view) = view_at(i, generation)
+        {
+            return Some((view, false));
+        }
+        // JustCity: a stand-in for this record stands and was looked at in
+        // full a frame or two ago ([`stand_look`]): as made, till then.
+        if noneutral::on()
+            && let Some([_, i, generation]) = super::record_at(handle)
+            && (i != 0 || generation != 0)
+            && self.stand.get(index as usize).is_some_and(|s| {
+                s.load(Ordering::Relaxed) == (u64::from(generation) << 32 | u64::from(i))
+            })
+            && self.stand_frame.get(index as usize).is_some_and(|f| {
+                let at = f.load(Ordering::Relaxed);
+                at != 0 && (crate::frame::current() + 1).saturating_sub(at) < stand_look()
             })
             && let Some(view) = view_at(i, generation)
         {
@@ -8738,6 +8847,20 @@ pub(crate) fn pop_causes() -> [u64; 4] {
 
 /// Whether a slot already made from its record is told so without the lock
 /// (`DARNER_QUICK_MIRROR=0`: with it, as before).
+/// JustCity: for how many frames a title slot whose stand-in stands
+/// (`DARNER_NO_NEUTRAL`) is taken as made before it is looked at in full
+/// again (`DARNER_NO_NEUTRAL_LOOK`, 1 to 60; 1: each frame). Every draw that
+/// read such a slot took its lock, read its record and tried its view
+/// again: 140,000 to 250,000 looks a run, and the recording threads' time a
+/// call went from 6 to 27 us (2 fps where 20 were, RTX 4050 6 GB,
+/// 2026-12-05).
+fn stand_look() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("DARNER_NO_NEUTRAL_LOOK").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(4, |n| n.clamp(1, 60))
+    })
+}
+
 fn quick_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_QUICK_MIRROR").is_none_or(|v| v != "0"))

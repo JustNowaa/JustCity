@@ -13,6 +13,8 @@ mod estimate;
 mod lang;
 #[cfg(windows)]
 mod launcher_ui;
+#[cfg(windows)]
+mod save_import;
 mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;

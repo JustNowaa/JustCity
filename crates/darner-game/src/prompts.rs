@@ -209,6 +209,149 @@ fn labels_for(
         .collect()
 }
 
+/// JustCity (`DARNER_PAD_GLYPHS=dualsense`): the icons of a gamepad's buttons are drawn as
+/// a PlayStation pad names them, for a player holding one. Set before the hook is placed.
+static PAD_SHAPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has the icon movie redrawn with the PlayStation names of the buttons instead of key
+/// caps: the four face buttons as a cross, a circle, a square and a triangle, the shoulders
+/// and triggers as L1, R1, L2 and R2, the stick clicks as L3 and R3. The pictures are plain
+/// outlines made here ([`pad_picture`]); the sticks and the d-pad keep the title's own.
+pub fn use_playstation_shapes() {
+    PAD_SHAPES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The middle of an icon cell.
+const MIDDLE_TWIPS: f64 = 640.0;
+const PAD_BLUE: [u8; 4] = [0x3B, 0x6F, 0xD6, 0xFF];
+const PAD_RED: [u8; 4] = [0xD8, 0x3A, 0x44, 0xFF];
+const PAD_PINK: [u8; 4] = [0xC8, 0x4F, 0xB2, 0xFF];
+const PAD_GREEN: [u8; 4] = [0x1F, 0xA3, 0x7C, 0xFF];
+const PAD_GREY: [u8; 4] = [0x30, 0x32, 0x3A, 0xFF];
+
+/// A point `x` right and `y` down of the cell's middle.
+fn from_middle(x: f64, y: f64) -> Point {
+    // Inside the cell by construction, so the conversion keeps the value.
+    #[expect(clippy::cast_possible_truncation, reason = "a position inside one icon cell")]
+    let twips = |v: f64| (MIDDLE_TWIPS + v).round() as i32;
+    Point { x: twips(x), y: twips(y) }
+}
+
+/// A circle about the cell's middle moved `down`, clockwise on the screen or the other way
+/// (a hole), as eight curves.
+fn circle(radius: f64, down: f64, clockwise: bool) -> Contour {
+    let turn = if clockwise { 1.0 } else { -1.0 };
+    let at = |radius: f64, eighths: f64| {
+        let angle = turn * eighths * std::f64::consts::TAU / 8.0;
+        from_middle(radius * angle.cos(), down + radius * angle.sin())
+    };
+    let outside = radius / (std::f64::consts::TAU / 16.0).cos();
+    Contour {
+        start: at(radius, 0.0),
+        edges: (0..8u8)
+            .map(|k| Edge::Curve {
+                control: at(outside, f64::from(k) + 0.5),
+                to: if k == 7 { at(radius, 0.0) } else { at(radius, f64::from(k) + 1.0) },
+            })
+            .collect(),
+    }
+}
+
+/// The outline through `corners` (right and down of the cell's middle), in their order or
+/// the other way (a hole).
+fn outline(corners: &[[f64; 2]], reversed: bool) -> Contour {
+    let mut points: Vec<Point> = corners.iter().map(|&[x, y]| from_middle(x, y)).collect();
+    if reversed {
+        points.reverse();
+    }
+    let start = points.first().copied().unwrap_or(Point { x: 0, y: 0 });
+    Contour {
+        start,
+        edges: points.iter().skip(1).copied().chain([start]).map(Edge::Line).collect(),
+    }
+}
+
+/// A rectangle about the cell's middle moved `down`, clockwise on the screen.
+fn rectangle(half_width: f64, half_height: f64, down: f64) -> [[f64; 2]; 4] {
+    [
+        [-half_width, down - half_height],
+        [half_width, down - half_height],
+        [half_width, down + half_height],
+        [-half_width, down + half_height],
+    ]
+}
+
+/// What a PlayStation pad calls a control that it names in letters.
+fn pad_label(controls: &[PadControl]) -> Option<&'static str> {
+    use PadControl as C;
+    Some(match controls {
+        [C::LeftShoulder] => "L1",
+        [C::LeftTrigger] => "L2",
+        [C::RightShoulder] => "R1",
+        [C::RightTrigger] => "R2",
+        [C::LeftStick] => "L3",
+        [C::RightStick] => "R3",
+        _ => return None,
+    })
+}
+
+/// An icon as a PlayStation pad pictures its control: the white back, the front's colour
+/// and the front's outlines. `None` for a control that keeps the title's picture, or when
+/// a letter has no glyph.
+fn pad_picture(
+    controls: &[PadControl],
+    glyphs: &HashMap<char, Glyph>,
+) -> Option<(Contour, [u8; 4], Vec<Contour>)> {
+    use PadControl as C;
+    let disc = || circle(MIDDLE_TWIPS - f64::from(CAP_MARGIN_TWIPS), 0.0, true);
+    Some(match controls {
+        [C::A] => {
+            // A plus of two bars, turned an eighth: one outline, so the middle is filled.
+            let (arm, half) = (285.0, 62.0);
+            let plus = [
+                [-half, -arm], [half, -arm], [half, -half], [arm, -half], [arm, half], [half, half],
+                [half, arm], [-half, arm], [-half, half], [-arm, half], [-arm, -half], [-half, -half],
+            ];
+            let turned: Vec<[f64; 2]> = plus
+                .iter()
+                .map(|&[x, y]| [(x - y) * std::f64::consts::FRAC_1_SQRT_2, (x + y) * std::f64::consts::FRAC_1_SQRT_2])
+                .collect();
+            (disc(), PAD_BLUE, vec![outline(&turned, false)])
+        }
+        [C::B] => (disc(), PAD_RED, vec![circle(300.0, 0.0, true), circle(205.0, 0.0, false)]),
+        [C::X] => (
+            disc(),
+            PAD_PINK,
+            vec![outline(&rectangle(265.0, 265.0, 0.0), false), outline(&rectangle(180.0, 180.0, 0.0), true)],
+        ),
+        [C::Y] => {
+            // Point up; the hole's sides the bar's width inside the outer ones.
+            let corners = |radius: f64| -> Vec<[f64; 2]> {
+                (0..3u8)
+                    .map(|k| {
+                        let angle = (f64::from(k) / 3.0 - 0.25) * std::f64::consts::TAU;
+                        [radius * angle.cos(), 55.0 + radius * angle.sin()]
+                    })
+                    .collect()
+            };
+            (disc(), PAD_GREEN, vec![outline(&corners(345.0), false), outline(&corners(175.0), true)])
+        }
+        // Options: three bars.
+        [C::Menu] => (
+            disc(),
+            PAD_GREY,
+            [-190.0, 0.0, 190.0].iter().map(|&down| outline(&rectangle(270.0, 48.0, down), false)).collect(),
+        ),
+        // The touch pad: a wide frame.
+        [C::View] => (
+            disc(),
+            PAD_GREY,
+            vec![outline(&rectangle(330.0, 215.0, 0.0), false), outline(&rectangle(250.0, 135.0, 0.0), true)],
+        ),
+        _ => (cap(), BLACK, label(&[pad_label(controls)?], glyphs)?),
+    })
+}
+
 /// The key cap: a rounded square, clockwise.
 fn cap() -> Contour {
     let (low, high) = (CAP_MARGIN_TWIPS, CELL_TWIPS - CAP_MARGIN_TWIPS);
@@ -386,6 +529,15 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    redrawn_icons(movie, glyph, PAD_SHAPES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`key_caps`], or with `pad` the PlayStation pictures ([`pad_picture`]).
+fn redrawn_icons(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    pad: bool,
+) -> Result<Vec<u8>, Refusal> {
     let movie = Movie::parse(movie).ok_or(Refusal::NotIconMovie)?;
     // The class table first: it alone tells most movies apart. The first
     // class of each known number names that icon's sprite.
@@ -427,7 +579,13 @@ pub(crate) fn key_caps(
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|(controls, _)| input_labels(controls))
+        .filter_map(|(controls, _)| {
+            if pad {
+                pad_label(controls).map(|name| vec![name])
+            } else {
+                input_labels(controls)
+            }
+        })
         .flatten()
         .flat_map(str::chars)
     {
@@ -449,6 +607,20 @@ pub(crate) fn key_caps(
             .iter()
             .any(|shape| uses.get(shape) != Some(&1) || definitions.get(shape) != Some(&1))
         {
+            continue;
+        }
+        if pad {
+            let Some((behind, colour, picture)) = pad_picture(controls, &glyphs) else {
+                continue;
+            };
+            let Some(picture) = gfx::shape(*front, colour, &picture) else {
+                continue;
+            };
+            bodies.push(gfx::shape(*back, WHITE, &[behind]).ok_or(Refusal::Unreadable)?);
+            bodies.push(picture);
+            for &shape in rest {
+                bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
+            }
             continue;
         }
         let Some(keys) = input_labels(controls) else {
@@ -620,6 +792,38 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    /// With the PlayStation pictures the face buttons, the shoulders, the triggers, the stick
+    /// clicks, Menu and View are drawn anew (a white back, then the picture), and the sticks
+    /// and the d-pad keep the title's.
+    #[test]
+    fn a_playstation_pad_names_its_buttons_and_keeps_the_sticks() {
+        use PadControl as C;
+        let icons = known_icons();
+        let drawn = super::redrawn_icons(&icon_movie(&icons), &square, true).expect("the icon movie");
+        let named = |number: u32| {
+            matches!(
+                controls(number),
+                Some([C::A | C::B | C::X | C::Y | C::Menu | C::View | C::LeftShoulder | C::RightShoulder | C::LeftTrigger | C::RightTrigger | C::LeftStick | C::RightStick])
+            )
+        };
+        redrawn_only(&drawn, |id| named(u32::from(id / 100)));
+        let bodies = shape_bodies(&drawn);
+        let body = |id: u16| bodies.iter().find(|(shape, _)| *shape == id).unwrap().1;
+        // A (icon 30): the back white, the cross blue.
+        assert_eq!(fill(body(3000)), WHITE_FILL);
+        assert_eq!(fill(body(3001)), [1, 0, 0x3B, 0x6F, 0xD6, 0xFF, 0, 0x10]);
+        // LB (icon 34): a cap with black letters.
+        assert_eq!(fill(body(3401)), BLACK_FILL);
+        // Every outline made here closes and fits the record.
+        let glyphs = squares("LR123");
+        for control in [C::A, C::B, C::X, C::Y, C::Menu, C::View, C::LeftTrigger, C::RightStick] {
+            let (behind, colour, picture) = super::pad_picture(&[control], &glyphs).expect("a picture");
+            assert!(darner_formats::gfx::shape(1, colour, &picture).is_some(), "{control:?}");
+            assert!(darner_formats::gfx::shape(2, [0xFF; 4], &[behind]).is_some(), "{control:?}");
+        }
+        assert!(super::pad_picture(&[C::Up], &glyphs).is_none());
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {

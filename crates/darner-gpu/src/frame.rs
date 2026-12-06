@@ -312,6 +312,16 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+/// Sleep up to the timeout. On Windows even a zero-length sleep can yield
+/// to another runnable thread, so a poll must skip the sleep call entirely.
+fn sleep_until_tick(wait: Duration, limit: Duration, sleep: impl FnOnce(Duration)) -> Duration {
+    let duration = wait.min(limit);
+    if !duration.is_zero() {
+        sleep(duration);
+    }
+    duration
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -342,13 +352,10 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
+    let slept = sleep_until_tick(wait, limit, std::thread::sleep);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
         TIMEOUT
     } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -356,9 +363,9 @@ pub(crate) extern "system" fn wait(
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, slept.as_micros() as u64);
     }
-    pace::waited(kind, timeout_ms, flags, hr, wait.min(limit));
+    pace::waited(kind, timeout_ms, flags, hr, slept);
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
@@ -525,6 +532,22 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_polls_skip_sleep_and_blocking_waits_use_the_shorter_duration() {
+        let tick = Duration::from_millis(33);
+        let short = Duration::from_millis(5);
+        let zero = Duration::ZERO;
+        for (wait, limit, expected) in [
+            (tick, zero, None), (zero, tick, None), (zero, zero, None),
+            (tick, short, Some(short)), (short, tick, Some(short)), (tick, tick, Some(tick)),
+        ] {
+            let mut requested = None;
+            let slept = sleep_until_tick(wait, limit, |duration| requested = Some(duration));
+            assert_eq!(requested, expected);
+            assert_eq!(slept, wait.min(limit));
+        }
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {

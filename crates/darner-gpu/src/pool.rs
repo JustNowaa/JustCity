@@ -1258,6 +1258,7 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
     CARD_ROOM.store(card_may_grow(room, memory, target, min_block), Ordering::Relaxed);
     CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
     CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
+    LAST_HEADROOM.store(memory.map_or(0, |[budget, used, ..]| (budget / 100 * last_percent()).saturating_sub(used)), Ordering::Relaxed);
     refresh_park_shared_room(memory);
 }
 
@@ -1408,7 +1409,15 @@ pub(crate) fn park_has_room(bytes: u64) -> bool {
     if parked_room() >= need && parked_widest_free(need) >= need {
         return true;
     }
-    card_hole_allowed() && texture_room() >= need && texture_widest_free(need) >= need
+    if card_hole_allowed() && texture_room() >= need && texture_widest_free(need) >= need {
+        return true;
+    }
+    // JustCity: the card under its last line ([`last_percent`]); else the texture has no place.
+    if last_percent() != 0 && LAST_HEADROOM.load(Ordering::Relaxed) >= BLOCK {
+        return true;
+    }
+    STARVED_AT.store(now().max(1), Ordering::Relaxed);
+    false
 }
 
 /// Empty parked blocks kept per parked pool (the PC's memory).
@@ -1618,6 +1627,48 @@ pub(crate) fn card_block_fullness() -> std::collections::HashMap<(usize, usize),
 /// Whether a texture made now goes straight to the parked pools.
 fn park_forced() -> bool {
     park_on() && PARK_NEXT.with(std::cell::Cell::get)
+}
+
+/// JustCity: the card's bytes texture blocks may still take as a last resort
+/// ([`last_percent`]), set by each texture pass ([`park_card_room`]).
+static LAST_HEADROOM: AtomicU64 = AtomicU64::new(0);
+/// Card blocks made as a last resort, textures placed so, and textures left
+/// with no place at all, since the start.
+static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// When a texture was last left with no place at all ([`now`]; 0: never).
+static STARVED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// JustCity: up to what share of the card's budget in use a texture block is
+/// made on the card when the park's target says no and the PC's memory takes
+/// no parked block either (`DARNER_TEX_LAST_PERCENT`, 93 by default, 50 to
+/// 97; 0: never, as before).
+///
+/// The park's target keeps room on the card for what comes after the
+/// textures (render targets, card copies, frame generation: with frame
+/// generation on it is 80 % of the budget less 2,300 MB). A texture over it
+/// is parked in the PC's memory, and where that has no room (commit near its
+/// limit, a 16 GB PC) it was made nowhere and its slot stayed due: in the
+/// testers' logs of 2026-12-05 an RTX 3060 12 GB stood at 8,134 MB of a
+/// budget of 11,347 MB (target 6,777) with 19,140 slots due, the oldest for
+/// 7,773 frames, 1,195 card blocks and 1,195 parked blocks refused in ten
+/// seconds; 25 of 41 logs show both refusals, up to 89,671 each. What the
+/// target keeps free is there by then, counted in the card's use, so the
+/// room left under the budget is the textures' before none is shown.
+fn last_percent() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match std::env::var("DARNER_TEX_LAST_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => 0,
+        Some(p) => p.clamp(50, 97),
+        None => 93,
+    })
+}
+
+/// Whether a texture found no place on the card or in the PC's memory in the
+/// last ten seconds: what else would take card memory it can do without
+/// leaves it then (`crate::shadow`, the windows in card memory the CPU maps).
+pub(crate) fn textures_starved() -> bool {
+    let at = STARVED_AT.load(Ordering::Relaxed);
+    at != 0 && last_percent() != 0 && now().saturating_sub(at) < 10_000
 }
 
 /// Whether a block of the card may be made for a texture now: always without
@@ -2560,7 +2611,7 @@ pub(crate) unsafe fn texture(
             BlockGrowth::Attempted(card_block(device, card_bytes).map(|heap| (heap, card_bytes)))
         })
     };
-    let parked = on_card.is_none() && park_on();
+    let mut parked = on_card.is_none() && park_on();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (pool, (piece, heap, again)) = match on_card {
         Some(taken) => {
@@ -2582,7 +2633,34 @@ pub(crate) unsafe fn texture(
             });
             match taken {
                 Some(taken) => (pool, taken),
-                None => return if poolable { Pooled::Deferred } else { Pooled::Unpooled },
+                None => {
+                    // JustCity: no place in the PC's memory either: the card, up to its last line.
+                    let last = if poolable && last_percent() != 0 {
+                        take_from_with_growth(card, len, align, Ripe::now, || {
+                            let card_bytes = Ripe::now().card_texture_block(len, preferred);
+                            if !take_headroom(&LAST_HEADROOM, card_bytes) {
+                                return BlockGrowth::Deferred;
+                            }
+                            LAST[0].fetch_add(1, Ordering::Relaxed);
+                            BlockGrowth::Attempted(card_block(device, card_bytes).map(|heap| (heap, card_bytes)))
+                        })
+                    } else {
+                        None
+                    };
+                    match last {
+                        Some(taken) => {
+                            LAST[1].fetch_add(1, Ordering::Relaxed);
+                            parked = false;
+                            (card, taken)
+                        }
+                        None if poolable => {
+                            LAST[2].fetch_add(1, Ordering::Relaxed);
+                            STARVED_AT.store(now().max(1), Ordering::Relaxed);
+                            return Pooled::Deferred;
+                        }
+                        None => return Pooled::Unpooled,
+                    }
+                }
             }
         }
         None => return Pooled::Unpooled,
@@ -2895,6 +2973,15 @@ pub(crate) fn park_report(frame: u64, memory: Option<[u64; 4]>) {
         small,
         crate::resource::small_waiting(),
     );
+    let [blocks, placed, nowhere] = [load(&LAST[0]), load(&LAST[1]), load(&LAST[2])];
+    if blocks + placed + nowhere != 0 {
+        tracing::info!(
+            "textures with no place under the park's target or in the PC's memory, since the start (DARNER_TEX_LAST_PERCENT={}; 0: left waiting, as before):              {placed} placed on the card under its last line ({blocks} card blocks made for them, {} MB left under the line now), {nowhere} left waiting with no place at all{}",
+            last_percent(),
+            mb(load(&LAST_HEADROOM)),
+            if textures_starved() { "; new windows of title memory stay out of card memory the CPU maps meanwhile" } else { "" },
+        );
+    }
 }
 
 #[cfg(test)]

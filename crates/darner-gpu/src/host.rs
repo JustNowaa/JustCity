@@ -1048,12 +1048,21 @@ fn memory_now(video: Option<[u64; 4]>) {
     } else {
         String::new()
     };
+    // JustCity: the PC's side of it, to tell whether RAM is short in play: what the process
+    // has in RAM of what it committed, the page faults it took since the line before (soft
+    // and hard together; Windows gives no split here), and the RAM free for everyone.
+    static FAULTS: AtomicU64 = AtomicU64::new(0);
+    let faults = u64::from(c.PageFaultCount);
+    let since = faults.wrapping_sub(FAULTS.swap(faults, Ordering::Relaxed)) & 0xffff_ffff;
     tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}",
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use; in RAM {} MB of the committed, {} page faults since the line before, free RAM on the PC {} MB{}",
         c.PagefileUsage >> 20,
         used >> 20,
         budget >> 20,
         shared >> 20,
+        c.WorkingSetSize >> 20,
+        since,
+        available_physical_ram().map_or(0, |b| b >> 20),
         breakdown
     );
 }
@@ -12088,6 +12097,16 @@ impl Host {
             }
             let crumbs = match dred.GetAutoBreadcrumbsOutput() {
                 Ok(crumbs) => crumbs,
+                // Ported from larp (gamingwithhomie/larp 4edb19d, GPL-3.0-or-later): without
+                // the settings the runtime answers DXGI_ERROR_UNSUPPORTED (0x887A0004), which
+                // reads like the removal's reason: it is not.
+                Err(_) if !dred_on() => {
+                    text.push_str(
+                        "; no breadcrumbs: device-removed data is off (DARNER_D3D12_DRED=1 in a diagnostics build \
+                         records the command each list stopped at and the faulting address)",
+                    );
+                    return text;
+                }
                 Err(e) => {
                     text.push_str(&format!("; no breadcrumbs ({e})"));
                     return text;

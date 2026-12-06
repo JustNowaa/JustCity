@@ -3668,6 +3668,19 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     if *FLAT.get_or_init(|| std::env::var_os("DARNER_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
+    // JustCity (`DARNER_TARGETS_PEAK_SETTLE=0`: kept for the run, as before): sized by the
+    // peak, half the peak again stayed kept for targets for good (640 MB on a 6 GB card
+    // whose queue said "no room" for a whole drive, RTX 4050, 2026-12-05). Once the targets
+    // have not grown by 64 MiB for the settle time, nothing is kept, as the flat reserve
+    // above does; growth starts the clock and the reserve again.
+    static PEAK_SETTLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if settle > 0
+        && targets >= 256 << 20
+        && now.saturating_sub(since) >= settle
+        && *PEAK_SETTLE.get_or_init(|| std::env::var_os("DARNER_TARGETS_PEAK_SETTLE").is_none_or(|v| v != "0"))
+    {
+        return 0;
+    }
     targets_kept_from_peak(most, targets, peak)
 }
 
@@ -7926,6 +7939,52 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
         })
         .map(|((_, k), &r)| (r as This, k[7] >> 16))
         .collect()
+}
+
+/// JustCity: the host copy of another texture placed at `address` that is the same picture
+/// as one of the description `desc` at other levels: the same dimension, layers and bytes
+/// per element or block, the same shape of width to height, and filled already. The widest
+/// such. The title's streaming gives a texture more levels by placing a new description
+/// over its memory; until that one is uploaded, the copy made for the old description is
+/// the right texture at the levels it had.
+#[cfg(windows)]
+pub(crate) fn prior_copy(
+    address: u64,
+    desc: &[u32; 14],
+    same_too: bool,
+    usable: &dyn Fn(&windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    // (`same_too`: at the address a texture moved from, a copy of the very description is
+    // the prior one; `usable`: whether the asker can show the copy, e.g. by its format.)
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let block = |f: u32| element(pc_format(f));
+    block(key[8])?;
+    let mut found: Vec<(u32, usize)> = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+            .filter(|&((_, k), _)| {
+                let mut blank = *k;
+                blank[1] = 0;
+                blank[13] = 0;
+                (same_too || blank != key)
+                    && k[0] == key[0]
+                    && k[6] == key[6]
+                    && k[4] != 0
+                    && u64::from(k[4]) * u64::from(key[5]) == u64::from(k[5]) * u64::from(key[4])
+                    && block(k[8]) == block(key[8])
+            })
+            .map(|((_, k), &r)| (k[4], r))
+            .collect()
+    };
+    found.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().find_map(|(_, r)| {
+        let copy = made_copy(r as This)?;
+        let filled = copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        // (Not one made of tiles: levels it was given no tiles for read as nothing.)
+        (filled && copy.tiled.is_none() && usable(&copy.texture)).then(|| copy.texture.clone())
+    })
 }
 
 /// The resource for a texture placed at `address` with the resource

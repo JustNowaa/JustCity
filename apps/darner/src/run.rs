@@ -713,6 +713,11 @@ pub fn run(
     // DARNER_PROMPTS said otherwise, so players on a pad saw keys.)
     if execute && keyboard_selected() {
         show_keys_in_prompts(&image, build);
+    } else if execute && std::env::var("DARNER_PAD_GLYPHS").is_ok_and(|v| v.eq_ignore_ascii_case("dualsense")) {
+        // JustCity: a PlayStation pad's names on the button prompts (the launcher's "Kumanda
+        // simgeleri"). The title has Xbox pictures only; the same hook that draws key caps
+        // redraws its icon movie. Not with keyboard prompts on: those win.
+        show_playstation_prompts(&image, build);
     } else if execute {
         println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
     }
@@ -833,6 +838,51 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { darner_loader::detail::apply_asked(image.base(), size) };
     }
+    // JustCity, after ReVIctory (GPL-3.0-or-later): the title's texture streaming retires
+    // finished batches before it issues more (`DARNER_TITLE_PUMP_RETIRE`, on unless 0), its
+    // job lists take twice as much a frame (`DARNER_TITLE_TEX_JOB_CAPS`, 2 unless set), its
+    // batch ring may be bigger (`DARNER_TITLE_STREAM_RING=32`, off unless asked), and its
+    // own quality levels may be set (`DARNER_TITLE_QUALITY`, off unless asked). Every place's
+    // bytes are compared first; another build of the title is left alone.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            // The pump and the job list maker call code of ours that polls the title's batch
+            // ring (`DARNER_TITLE_PUMP_POLL`, `DARNER_TITLE_PUMP_WAIT_US`, `DARNER_TITLE_POLL_MID`,
+            // on unless 0 as ReVIctory's launcher sets them; `darner_hle::title_pump`).
+            let asked = darner_hle::title_pump::asked(image.base());
+            darner_loader::stream_pump::apply_asked(image.base(), size, asked);
+            darner_loader::stream_limits::apply_asked(image.base(), size);
+            darner_loader::title_quality::apply_asked(image.base(), size);
+            // JustCity, after ReVIctory: the F1 cheat page needs a call-in on the threads with
+            // the game's task queues (`DARNER_CHEATS`, on unless 0): its task-queue function
+            // calls ours first (an atomic load until the page is opened once).
+            let hook: extern "system" fn(i32, usize) = darner_hle::title_queue_hook;
+            // SAFETY: the image stays mapped and nothing of it has run yet; the hook is a
+            // function of ours of that signature that does not unwind.
+            darner_loader::queue_hook::apply_asked(image.base(), size, hook as usize);
+            // JustCity, after ViceHook: the cheat page's density and clear-area rows call the
+            // game's script natives, found by the id each handler states; `PLAYER_PED_ID`
+            // calls ours first (an atomic load until a row is used). Left alone when ViceHook
+            // is loaded: the rows go through its exports then.
+            #[cfg(target_arch = "x86_64")]
+            {
+                use darner_hle::title_natives as natives;
+                let tick: extern "system" fn(*const natives::Context) = natives::tick_hook;
+                // SAFETY: as above; the hook is a function of ours that does not unwind.
+                darner_loader::native_hook::apply_asked(
+                    image.base(),
+                    size,
+                    &natives::WANTED,
+                    natives::PLAYER_PED_ID,
+                    tick as usize,
+                    natives::leave_unpatched(),
+                );
+            }
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -842,6 +892,8 @@ pub fn run(
     darner_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { darner_hle::mousehook::install(image.base()) };
+    // SAFETY: as above.
+    unsafe { darner_hle::texevents::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // JustCity: the sampling profiler in the `ab` builds too (`DARNER_PROFILE=1`), so that what
@@ -957,6 +1009,22 @@ fn show_keys_in_prompts(
     // image is bound and no title thread is running yet.
     match unsafe { darner_game::prompts::hook::install(image, build.key_prompts) } {
         Ok(()) => println!("prompts        keyboard keys: hook placed"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
+}
+
+/// `DARNER_PAD_GLYPHS=dualsense`: see `darner_game::prompts::use_playstation_shapes`.
+#[cfg(windows)]
+fn show_playstation_prompts(image: &darner_loader::LoadedImage, build: Option<&darner_game::KnownBuild>) {
+    let Some(build) = build else {
+        println!("prompts        gamepad pictures: PlayStation prompts require a known build");
+        return;
+    };
+    darner_game::prompts::use_playstation_shapes();
+    // SAFETY: the original executable's hash matched this build. The mapped
+    // image is bound and no title thread is running yet.
+    match unsafe { darner_game::prompts::hook::install(image, build.key_prompts) } {
+        Ok(()) => println!("prompts        PlayStation button names: hook placed (DARNER_PAD_GLYPHS=dualsense)"),
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }
 }

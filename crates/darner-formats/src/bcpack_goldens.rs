@@ -3,14 +3,14 @@
 
 use super::*;
 
-struct Case {
-    name: &'static str,
-    packed: &'static str,
-    size: usize,
-    hash: u64,
+pub(super) struct Case {
+    pub(super) name: &'static str,
+    pub(super) packed: &'static str,
+    pub(super) size: usize,
+    pub(super) hash: u64,
 }
 
-fn hex(text: &str) -> Vec<u8> {
+pub(super) fn hex(text: &str) -> Vec<u8> {
     text.as_bytes().chunks_exact(2).map(|pair| {
         u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
     }).collect()

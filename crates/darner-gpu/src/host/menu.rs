@@ -47,6 +47,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::font::{Canvas, Face, Rgb, border, bpp, glyph_char, layout_scale, s, shadow, text_px, theme, ui_scale};
 use super::menu_tr::tr;
+
+/// JustCity: the CHEATS page's rows.
+#[path = "menu_cheats.rs"]
+mod page;
+// JustCity: the menu drawn as a drawer with egui (after ReVIctory's in-game menu), and the
+// painter that puts egui's meshes on the card.
+#[path = "menu_drawer.rs"]
+mod drawer;
+#[path = "menu_paint.rs"]
+mod paint;
 use super::{Host, HostList, transition};
 
 /// The longest line of text in the box, in characters: what a row does, a note.
@@ -310,7 +320,7 @@ const ITEMS: &[Item] = &[
     // after that makes it CUSTOM.
     Item { var: PRESET, label: "PRESETS", values: &[("custom", "CUSTOM"), ("ultra", "ULTRA PERFORMANCE"), ("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH"), ("veryhigh", "VERY HIGH"), ("max", "MAX (HIGHEST QUALITY)")], live: false },
     // Which rows are shown under it (`page_of`).
-    Item { var: PAGE, label: "PAGE", values: &[("picture", "PICTURE"), ("lighting", "LIGHTING"), ("memory", "MEMORY"), ("framegen", "FRAME GENERATION"), ("display", "DISPLAY AND INFO"), ("stats", "STATS PANEL"), ("controls", "CONTROLS"), ("tools", "TOOLS (SHADERS, SAVES, RESET)"), ("advanced", "ADVANCED (FOR TESTS)")], live: false },
+    Item { var: PAGE, label: "PAGE", values: &[("picture", "PICTURE"), ("lighting", "LIGHTING"), ("memory", "MEMORY"), ("framegen", "FRAME GENERATION"), ("display", "DISPLAY AND INFO"), ("stats", "STATS PANEL"), ("controls", "CONTROLS"), ("cheats", "CHEATS"), ("tools", "TOOLS (SHADERS, SAVES, RESET)"), ("advanced", "ADVANCED (FOR TESTS)")], live: false },
     // The size the game draws at: the Series X sizes, or in their place the Series S ones.
     Item { var: X_RES, label: "RESOLUTION", values: &[("1440", "2560X1440"), ("1080to1440", "1920X1080 TO 2560X1440"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "RESOLUTION", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (ARMS FLICKER)")], live: false },
@@ -413,7 +423,7 @@ pub struct LauncherRow {
 /// The menu's pages (saved name, shown name), without the tools: those act on a running game.
 pub fn launcher_pages() -> Vec<(&'static str, &'static str)> {
     let pages = ITEMS.iter().find(|i| i.var == PAGE).map_or(&[][..], |i| i.values);
-    pages.iter().copied().filter(|(page, _)| *page != "tools").collect()
+    pages.iter().copied().filter(|(page, _)| *page != "tools" && *page != "cheats").collect()
 }
 
 /// Every setting of the menu, in its order: not the page row, nor the rows that only open
@@ -1176,6 +1186,30 @@ struct Layout {
     note_y: u32,
     repo_y: u32,
     foot_px: u32,
+    /// JustCity: the pages down the box's left side: the side's width, a page's band (its
+    /// left and right edges, the top of the first, a band's height, how far under its top
+    /// its text lies and that text's height), and the room left free at the box's right.
+    side: u32,
+    tab_x0: u32,
+    tab_x1: u32,
+    tab_y: u32,
+    tab_h: u32,
+    tab_text: u32,
+    tab_px: u32,
+    edge: u32,
+}
+
+/// The first of the CHEATS page's rows (`page::ROWS`): they come after the settings and the
+/// actions.
+const CHEAT0: usize = ITEMS.len() + ACTIONS.len();
+
+/// The pages down the box's side as they are drawn: their names, the one shown, and the one
+/// under the mouse.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Side {
+    tabs: Vec<&'static str>,
+    current: Option<usize>,
+    hover: Option<usize>,
 }
 
 impl Layout {
@@ -1193,13 +1227,22 @@ impl Layout {
         let note_y = about_y + 3 * foot_step;
         let repo_y = note_y + u(16);
         let row_px = text_px(13, pct);
-        let value_x = u(366);
+        let side = u(168);
+        let value_x = side + u(366);
         Layout {
             pct,
-            width: u(676),
+            width: side + u(676),
             height: repo_y + u(29),
             bar,
-            pad: u(16),
+            pad: side + u(16),
+            side,
+            tab_x0: u(8),
+            tab_x1: side - u(8),
+            tab_y: rows_y,
+            tab_h: u(26),
+            tab_text: u(5),
+            tab_px: text_px(12, pct),
+            edge: u(16),
             title_y,
             title_px: text_px(17, pct),
             hint_y: title_y + u(3),
@@ -1209,11 +1252,11 @@ impl Layout {
             divider_y,
             rows_y,
             row_h,
-            row_x0: u(10),
-            row_x1: u(676) - u(10),
+            row_x0: side + u(10),
+            row_x1: side + u(676) - u(10),
             row_text: u(2),
             row_px,
-            label_x: u(22),
+            label_x: side + u(22),
             value_x,
             // Two characters on: the arrow and the space after it.
             step_x: value_x + row_px * 11 / 10,
@@ -1242,11 +1285,27 @@ impl Layout {
         (slot < ROWS).then_some(slot)
     }
 
-    /// Where the box lies in a picture of `width` x `height`: in the middle, as much of it
-    /// as the picture holds. Its left, its top, and the size shown.
+    /// The band of page `tab` at the box's side: its top and its bottom.
+    fn tab_band(&self, tab: usize) -> (u32, u32) {
+        let top = self.tab_y + tab as u32 * self.tab_h;
+        (top, top + self.tab_h)
+    }
+
+    /// The page of `pages` whose band holds the point `(x, y)` of the box.
+    fn tab_at(&self, (x, y): (u32, u32), pages: usize) -> Option<usize> {
+        if x < self.tab_x0 || x >= self.tab_x1 {
+            return None;
+        }
+        let tab = (y.checked_sub(self.tab_y)? / self.tab_h) as usize;
+        (tab < pages).then_some(tab)
+    }
+
+    /// Where the box lies in a picture of `width` x `height`: at its left (JustCity: the
+    /// game stays in view beside it), a small margin in, half way down, as much of it as the
+    /// picture holds. Its left, its top, and the size shown.
     fn placed(&self, (width, height): (u32, u32)) -> (u32, u32, u32, u32) {
         let (w, h) = (self.width.min(width), self.height.min(height));
-        ((width - w) / 2, (height - h) / 2, w, h)
+        (s(24, layout_scale(self.pct)).min(width - w), (height - h) / 2, w, h)
     }
 
     /// The frame-rate line's box in the corner while the menu is closed: its room for the
@@ -1317,6 +1376,8 @@ enum Row {
     Bind { label: &'static str, value: String },
     /// A line that does something when picked (an action, a save to import, the way back).
     Line { text: String, colour: Rgb, strong: bool },
+    /// A cheat: its name and what it stands at, between arrows if it is one of a list.
+    Cheat { label: &'static str, value: String, colour: Rgb, arrows: bool },
 }
 
 /// What the box shows, top to bottom. The picture is drawn from it, and the tests read it
@@ -1356,6 +1417,7 @@ impl View {
                     format!("{cursor} {label:<27} < {value} >{}{mark}", if mark.is_empty() { "" } else { " " })
                 }
                 Row::Bind { label, value } => format!("{cursor} {label:<27} {value}"),
+                Row::Cheat { label, value, .. } => format!("{cursor} {label:<27} {value}"),
                 Row::Line { text, .. } => format!("{cursor} {text}"),
             };
             out.push(line.chars().take(COLUMNS as usize).collect());
@@ -1380,7 +1442,7 @@ fn value_colour(var: &str, shown: &str) -> Rgb {
     match shown {
         "ON" | "SHOWN" | "2X" | "3X" | "4X" | "5X" | "6X (MOST)" => theme::MINT,
         "OFF" | "HIDDEN" | "NONE" | "0% (OFF)" | "OFF (SOLID)" | "0 OFF" | "1 (OFF)" | "NOT SET" => theme::MUTED,
-        _ if matches!(var, PRESET | DLSS | X_RES | S_RES | CONSOLE | BINDS) => theme::CYAN,
+        _ if matches!(var, PRESET | DLSS | X_RES | S_RES | CONSOLE | BINDS) => theme::ORANGE,
         _ => theme::TEXT,
     }
 }
@@ -1389,31 +1451,57 @@ fn value_colour(var: &str, shown: &str) -> Rgb {
 fn action_colour(action: usize, picked: bool) -> Rgb {
     match action {
         SAVE_RESTART | SAVE_QUIT => theme::PINK,
-        SAVE_NEXT | EXPORT | IMPORT => theme::CYAN,
+        SAVE_NEXT | EXPORT | IMPORT => theme::ORANGE,
         CLEAR | RESET => theme::AMBER,
         _ if picked => theme::TEXT,
         _ => theme::LABEL,
     }
 }
 
-/// The box's picture: `view` drawn by `layout`.
+/// The box's picture: `view` drawn by `layout`, no pages at its side.
+#[cfg(test)]
 fn render(view: &View, layout: &Layout) -> Option<Canvas> {
+    render_with(view, layout, &Side::default())
+}
+
+/// The box's picture: `view` drawn by `layout`, with the pages of `side` down its left.
+fn render_with(view: &View, layout: &Layout, side: &Side) -> Option<Canvas> {
     let l = layout;
     let mut c = Canvas::new(l.width, l.height)?;
     let (line, shade) = (border(l.pct), shadow(l.pct));
-    let (left, right) = (l.pad as i32, (l.width - l.pad) as i32);
+    let (left, right) = (l.pad as i32, (l.width - l.edge) as i32);
     let lp = layout_scale(l.pct);
 
     c.clear(theme::BG);
+    // The side: a shade darker than a card of the launcher's, a line at its right.
+    c.fill_rect(0, 0, l.side, l.height, theme::GRAPH_BG);
+    c.fill_rect(l.side, 0, l.side + line, l.height, theme::DIVIDER);
     c.stroke_border(line, l.height, theme::BORDER);
-    c.top_gradient_bar(l.width, l.bar, theme::PINK, theme::CYAN);
+    c.top_gradient_bar(l.width, l.bar, theme::PINK, theme::ORANGE);
+    let tab_left = (l.tab_x0 + s(10, lp)) as i32;
+    c.text(tab_left, l.title_y as i32, "JUSTCITY", Face::head(l.title_px), theme::PINK, shade);
+    c.text(tab_left, l.help_y as i32, tr("PAGES"), Face::mono(l.help_px, false), theme::MUTED, shade);
+    for (i, name) in side.tabs.iter().enumerate() {
+        let (top, bottom) = l.tab_band(i);
+        let bottom = bottom - s(2, lp);
+        let current = side.current == Some(i);
+        if current || side.hover == Some(i) {
+            c.fill_rect(l.tab_x0, top, l.tab_x1, bottom, if current { theme::ROW_HI } else { theme::DIVIDER });
+        }
+        if current {
+            c.fill_rect(l.tab_x0, top, l.tab_x0 + s(3, lp), bottom, theme::PINK);
+        }
+        let face = Face::mono(l.tab_px, current);
+        let name = c.fitted(tr(name), face, l.tab_x1 as i32 - s(6, lp) as i32 - tab_left);
+        c.text(tab_left, (top + l.tab_text) as i32, name, face, if current { theme::TEXT } else { theme::LABEL }, shade);
+    }
 
     c.text(left, l.title_y as i32, tr(view.title), Face::head(l.title_px), theme::TEXT, shade);
     c.text_right(right, l.hint_y as i32, tr(view.hint), Face::mono(l.hint_px, false), theme::MUTED, shade);
     let help_face = Face::mono(l.help_px, false);
     let help = c.fitted(tr(view.help), help_face, right - left);
     c.text(left, l.help_y as i32, help, help_face, theme::MUTED, shade);
-    c.fill_rect(l.pad, l.divider_y, l.width - l.pad, l.divider_y + line, theme::DIVIDER);
+    c.fill_rect(l.pad, l.divider_y, l.width - l.edge, l.divider_y + line, theme::DIVIDER);
 
     if let Some(lead) = view.lead {
         c.text(l.label_x as i32, (l.band(0).0 + l.row_text) as i32, tr(lead), Face::mono(l.row_px, false), theme::AMBER, shade);
@@ -1451,9 +1539,23 @@ fn render(view: &View, layout: &Layout) -> Option<Canvas> {
             }
             Row::Bind { label, value } => {
                 c.text(l.label_x as i32, y, tr(label), face, name, shade);
-                let colour = if value == "NONE" { theme::MUTED } else { theme::CYAN };
+                let colour = if value == "NONE" { theme::MUTED } else { theme::ORANGE };
                 let value = c.fitted(tr(value), face, right - l.value_x as i32);
                 c.text(l.value_x as i32, y, value, face, colour, shade);
+            }
+            Row::Cheat { label, value, colour, arrows } => {
+                c.text(l.label_x as i32, y, tr(label), face, name, shade);
+                if *arrows {
+                    let room = right - l.step_x as i32 - c.text_width(" >", face);
+                    let value = c.fitted(tr(value), face, room);
+                    c.text(l.value_x as i32, y, "<", face, *colour, shade);
+                    c.text(l.step_x as i32, y, value, face, *colour, shade);
+                    let end = l.step_x as i32 + c.text_width(value, face);
+                    c.text(end, y, " >", face, *colour, shade);
+                } else {
+                    let value = c.fitted(tr(value), face, right - l.step_x as i32);
+                    c.text(l.step_x as i32, y, value, face, *colour, shade);
+                }
             }
             Row::Line { text, colour, strong } => {
                 let face = Face::mono(l.row_px, *strong);
@@ -1463,7 +1565,7 @@ fn render(view: &View, layout: &Layout) -> Option<Canvas> {
         }
     }
 
-    c.fill_rect(l.pad, l.footer_y, l.width - l.pad, l.footer_y + line, theme::DIVIDER);
+    c.fill_rect(l.pad, l.footer_y, l.width - l.edge, l.footer_y + line, theme::DIVIDER);
     let foot = Face::mono(l.foot_px, false);
     for (i, about) in view.about.iter().enumerate() {
         let about = c.fitted(tr(about), foot, right - left);
@@ -1491,9 +1593,9 @@ fn render_pill(text: &str, layout: &Layout) -> Option<(Canvas, (u32, u32))> {
     c.fill_rect(0, 0, width, height, theme::BORDER);
     let line = border(layout.pct);
     c.fill_rect(line, line, width - line, height - line, theme::BG);
-    c.top_gradient_bar(width, bar, theme::PINK, theme::CYAN);
+    c.top_gradient_bar(width, bar, theme::PINK, theme::ORANGE);
     let text = c.fitted(text, face, (width - 2 * pad) as i32);
-    c.text(pad as i32, (bar + s(5, lp)) as i32, text, face, theme::CYAN, shadow(layout.pct));
+    c.text(pad as i32, (bar + s(5, lp)) as i32, text, face, theme::ORANGE, shadow(layout.pct));
     Some((c, (width, height)))
 }
 
@@ -1596,6 +1698,14 @@ pub(super) struct Menu {
     /// The preset shown on the PRESETS row but not applied yet: left and right only pick one,
     /// Enter applies it (a stray press must not change resolution and ray tracing).
     preset_pick: Option<String>,
+    /// JustCity: the page at the box's side the mouse is on.
+    tab_hover: Option<usize>,
+    /// The CHEATS page: what is picked on its lists, and when it was drawn last (what the
+    /// game's side says changes without a key).
+    cheat: page::Picks,
+    cheat_tick: Option<Instant>,
+    /// JustCity: the drawer (egui) the menu is shown as, unless `DARNER_MENU_OLD=1`.
+    ui: drawer::Front,
 }
 
 impl Menu {
@@ -1620,7 +1730,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None }
+        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() }
     }
 
     fn open() -> bool {
@@ -1648,9 +1758,86 @@ impl Menu {
         })
     }
 
-    /// The rows shown, settings then actions.
+    /// The rows shown, settings then actions; on the CHEATS page its rows between them.
     fn rows(&self) -> Vec<usize> {
-        (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
+        let mut rows: Vec<usize> = (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect();
+        if self.on_cheats() {
+            let at = rows.iter().position(|r| *r >= ITEMS.len()).unwrap_or(rows.len());
+            rows.splice(at..at, (0..page::ROWS.len()).map(|i| CHEAT0 + i));
+        }
+        rows
+    }
+
+    /// Whether the CHEATS page is the one shown.
+    fn on_cheats(&self) -> bool {
+        self.value(PAGE) == "cheats"
+    }
+
+    /// The pages down the box's side: every value of the PAGE row by its short name (not
+    /// while the saves or the key bindings are shown: those lists have no pages).
+    fn side(&self) -> Side {
+        if self.picking || self.binds.is_some() {
+            return Side::default();
+        }
+        let Some(item) = ITEMS.iter().find(|i| i.var == PAGE) else { return Side::default() };
+        let now = match self.value(PAGE) {
+            "" => "picture",
+            page => page,
+        };
+        Side {
+            tabs: item.values.iter().map(|(_, shown)| shown.split(" (").next().unwrap_or(shown)).collect(),
+            current: item.values.iter().position(|(name, _)| *name == now),
+            hover: self.tab_hover,
+        }
+    }
+
+    /// The page at the box's side under the swap-chain point `pos`.
+    fn tab_hit(&self, (bx, by): (u32, u32)) -> Option<usize> {
+        let pages = self.side().tabs.len();
+        let (width, height) = self.backbuffer;
+        if pages == 0 || width == 0 || height == 0 {
+            return None;
+        }
+        let layout = self.layout();
+        let (box_x, box_y, w, h) = layout.placed((width, height));
+        if bx < box_x || bx >= box_x + w || by < box_y || by >= box_y + h {
+            return None;
+        }
+        layout.tab_at((bx - box_x, by - box_y), pages)
+    }
+
+    /// Turns to page `tab` (a click on its name): its first row of its own is picked.
+    fn go_page(&mut self, tab: usize) {
+        let Some(page) = ITEMS.iter().position(|i| i.var == PAGE) else { return };
+        let Some((name, _)) = ITEMS[page].values.get(tab) else { return };
+        self.values[page] = (*name).to_owned();
+        self.preset_pick = None;
+        self.note.clear();
+        let rows = self.rows();
+        self.at = rows.iter().copied().find(|r| *r != page && ITEMS.get(*r).is_none_or(|i| i.var != PRESET)).unwrap_or(page);
+        self.changed = true;
+    }
+
+    /// Row `i` of the CHEATS page as it is drawn.
+    fn cheat_row(&self, i: usize, snap: &page::Snap) -> Row {
+        let (value, tone, arrows) = self.cheat.shown(i, snap);
+        let colour = match tone {
+            page::Tone::On => theme::MINT,
+            page::Tone::Off | page::Tone::Missing => theme::MUTED,
+            page::Tone::Plain => theme::ORANGE,
+        };
+        Row::Cheat { label: page::ROWS[i].label, value, colour, arrows }
+    }
+
+    /// A press on row `i` of the CHEATS page: `step` -1 or +1 (left, right, a click on the
+    /// value) or 0 (Enter, a click on the name). Only this asks the game for a cheat.
+    fn cheat_input(&mut self, i: usize, step: isize) {
+        crate::cheats::set_cheats_enabled(true);
+        if let Some(cheat) = self.cheat.input(i, step, &page::Snap::take()) {
+            crate::cheats::request_cheat(cheat);
+        }
+        self.note.clear();
+        self.changed = true;
     }
 
     /// Visible main-menu rows in the current scroll window.
@@ -1731,10 +1918,13 @@ impl Menu {
             crate::SettingsPadMode::Off => ("F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
         };
         let picked = visible.iter().position(|row| *row == self.at);
+        let snap = self.on_cheats().then(page::Snap::take);
         let rows = visible
             .iter()
             .map(|&row| {
-                if let Some(item) = ITEMS.get(row) {
+                if let (Some(i), Some(snap)) = (row.checked_sub(CHEAT0), &snap) {
+                    self.cheat_row(i, snap)
+                } else if let Some(item) = ITEMS.get(row) {
                     let value = &self.values[row];
                     let pick = self.preset_pick.as_ref().filter(|_| item.var == PRESET);
                     let shown = match pick {
@@ -1752,29 +1942,37 @@ impl Menu {
             })
             .collect();
         let (about, about_colour) = self.about(streamline_configured);
-        let note = if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() };
+        let note = if !self.note.is_empty() {
+            self.note.clone()
+        } else if snap.is_some() {
+            page::unavailable().or_else(page::note).unwrap_or_else(|| page::NOTE.to_owned())
+        } else {
+            "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned()
+        };
         View { title: TITLE, hint, help, lead: None, rows, picked, about, about_colour, note }
     }
 
     /// What the row picked does, in the three lines under the list, and the colour it is
     /// said in: a warning's for what costs something, an accent's for what saves or shares.
     fn about(&self, streamline_configured: bool) -> ([&'static str; 3], Rgb) {
-        if self.at == ITEMS.len() + PRELOAD {
-            (ABOUT_PRELOAD, theme::CYAN)
+        if let Some(i) = self.at.checked_sub(CHEAT0) {
+            (page::about(i), theme::ORANGE)
+        } else if self.at == ITEMS.len() + PRELOAD {
+            (ABOUT_PRELOAD, theme::ORANGE)
         } else if self.at == ITEMS.len() + CLEAR {
             (ABOUT_CLEAR, theme::AMBER)
         } else if self.at == ITEMS.len() + EXPORT {
-            (ABOUT_EXPORT, theme::CYAN)
+            (ABOUT_EXPORT, theme::ORANGE)
         } else if self.at == ITEMS.len() + IMPORT {
-            (ABOUT_IMPORT, theme::CYAN)
+            (ABOUT_IMPORT, theme::ORANGE)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             (ABOUT_MFG, theme::AMBER)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
-            (ABOUT_S_RES, theme::CYAN)
+            (ABOUT_S_RES, theme::ORANGE)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FORCE_MFG) {
             (ABOUT_FORCE_MFG, theme::AMBER)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == "DARNER_SHADOW_LIFT") {
-            (ABOUT_SHADOW_LIFT, theme::CYAN)
+            (ABOUT_SHADOW_LIFT, theme::ORANGE)
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && !streamline_configured
@@ -1787,7 +1985,7 @@ impl Menu {
         } else if self.at == ITEMS.len() + SAVE_RESTART {
             (ABOUT_SAVE_RESTART, theme::PINK)
         } else if self.at == ITEMS.len() + SAVE_NEXT {
-            (ABOUT_SAVE_NEXT, theme::CYAN)
+            (ABOUT_SAVE_NEXT, theme::ORANGE)
         } else if self.at == ITEMS.len() + SAVE_QUIT {
             (ABOUT_SAVE_QUIT, theme::PINK)
         } else if self.at == ITEMS.len() + RESET {
@@ -1795,7 +1993,7 @@ impl Menu {
         } else if self.at == ITEMS.len() + CLOSE {
             (ABOUT_CLOSE, theme::MUTED)
         } else {
-            (ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var)), theme::CYAN)
+            (ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var)), theme::ORANGE)
         }
     }
 
@@ -1814,7 +2012,7 @@ impl Menu {
             })
             .collect();
         let note = if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() };
-        View { title: BINDS_TITLE, hint: BINDS_HINT, help: BINDS_HELP, lead: None, rows, picked, about: ABOUT_BINDS, about_colour: theme::CYAN, note }
+        View { title: BINDS_TITLE, hint: BINDS_HINT, help: BINDS_HELP, lead: None, rows, picked, about: ABOUT_BINDS, about_colour: theme::ORANGE, note }
     }
 
     /// While a binding waits for its key: the key or button pressed is written.
@@ -1850,7 +2048,7 @@ impl Menu {
             .map(|&row| match self.imports.get(row) {
                 Some(name) => {
                     let picked = row == self.import_at;
-                    Row::Line { text: shown_name(name), colour: if picked { theme::CYAN } else { theme::TEXT }, strong: picked }
+                    Row::Line { text: shown_name(name), colour: if picked { theme::ORANGE } else { theme::TEXT }, strong: picked }
                 }
                 None => Row::Line { text: PICK_BACK.to_owned(), colour: theme::PINK, strong: true },
             })
@@ -1864,7 +2062,7 @@ impl Menu {
             rows,
             picked,
             about: ABOUT_PICK,
-            about_colour: theme::CYAN,
+            about_colour: theme::ORANGE,
             note,
         }
     }
@@ -2283,6 +2481,9 @@ impl Menu {
         self.binds = None;
         self.last_cursor = None;
         self.preset_pick = None;
+        self.tab_hover = None;
+        self.ui.clicks = 0;
+        self.ui.wheel = 0;
         self.changed = true;
     }
 
@@ -2330,6 +2531,11 @@ impl Menu {
     fn handle_hover(&mut self, cursor: Option<(u32, u32)>) -> Option<BoxHit> {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
             return None;
+        }
+        let tab = cursor.and_then(|pos| self.tab_hit(pos));
+        if tab != self.tab_hover {
+            self.tab_hover = tab;
+            self.changed = true;
         }
         let Some(pos) = cursor else {
             self.last_cursor = None;
@@ -2457,6 +2663,10 @@ impl Menu {
                 b.listen();
                 self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
             }
+        } else if let Some(i) = hit.row.checked_sub(CHEAT0) {
+            // On the name: does it. On the value: its left arrow steps back, the rest on.
+            self.at = hit.row;
+            self.cheat_input(i, if hit.x < layout.value_x { 0 } else { setting_step(&layout, hit.x) });
         } else if hit.row < ITEMS.len() {
             self.at = hit.row;
             if ITEMS[hit.row].var == BINDS {
@@ -2531,7 +2741,9 @@ impl Menu {
         }
         let toggles = pressed.iter().filter(|key| matches!(key, MenuKey::Pad(VK_F1))).count();
         let cursor = if was_open { self.cursor() } else { None };
-        let mut pending_hit = if was_open { self.handle_hover(cursor) } else { None };
+        // JustCity: the drawer takes the mouse as egui's (`Menu::draw_drawer`).
+        let drawer = self.drawer_on();
+        let mut pending_hit = if was_open && !drawer { self.handle_hover(cursor) } else { None };
         for event in pressed {
             let vk = match event {
                 MenuKey::Keyboard(vk) => vk,
@@ -2580,6 +2792,18 @@ impl Menu {
                 continue;
             }
             if vk == VK_LBUTTON {
+                if drawer {
+                    if !self.waiting_for_a_key() {
+                        self.ui.clicks += 1;
+                    }
+                    continue;
+                }
+                // A click on a page's name at the box's side turns to it.
+                if let Some(tab) = cursor.and_then(|pos| self.tab_hit(pos)) {
+                    self.go_page(tab);
+                    pending_hit = cursor.and_then(|pos| self.hit_test(pos));
+                    continue;
+                }
                 self.handle_left_click(pending_hit);
                 pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
@@ -2641,6 +2865,9 @@ impl Menu {
                     }
                     self.at = self.step(if vk == VK_UP { -1 } else { 1 });
                 }
+                VK_LEFT | VK_RIGHT | VK_RETURN if self.at >= CHEAT0 && self.on_cheats() => {
+                    self.cheat_input(self.at - CHEAT0, if vk == VK_LEFT { -1 } else if vk == VK_RIGHT { 1 } else { 0 });
+                }
                 VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == BINDS) => match binds::Binds::open() {
@@ -2668,7 +2895,22 @@ impl Menu {
         if Self::open() {
             let notches = crate::take_settings_menu_wheel_notches();
             if notches != 0 {
-                self.scroll(notches);
+                if self.drawer_on() {
+                    self.ui.wheel += notches;
+                } else {
+                    self.scroll(notches);
+                }
+            }
+            // The CHEATS page: the game's side is told the page was opened (nothing of the
+            // title's is called before), its lists are asked for once, and the page is drawn
+            // again four times a second (what the game answered changes without a key).
+            if self.on_cheats() && !self.picking && self.binds.is_none() && self.cheat_tick.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+                self.cheat_tick = Some(Instant::now());
+                crate::cheats::set_cheats_enabled(true);
+                if let Some(cheat) = self.cheat.tick(&page::Snap::take()) {
+                    crate::cheats::request_cheat(cheat);
+                }
+                self.changed = true;
             }
         }
         if toggles != 0 {
@@ -2682,6 +2924,11 @@ impl Menu {
         let pct = ui_scale(height);
         // The mouse is mapped by the picture's size (`Menu::cursor`, `Menu::hit_test`).
         self.backbuffer = (width, height);
+        // JustCity: open, the menu is the drawer at the left (egui); the old box below is
+        // drawn with `DARNER_MENU_OLD=1`, or if the drawer could not be.
+        if Self::open() && self.drawer_on() && self.draw_drawer(host, list, back, (width, height), format) {
+            return;
+        }
         // A failed making of the buffers gives up on this picture only: a
         // resize (or a format change) tries again, so one transient
         // failure does not take the menu and the frame-rate line away for
@@ -2714,7 +2961,7 @@ impl Menu {
         let picture = if std::mem::take(&mut self.changed) {
             match &line {
                 Some(line) => render_pill(line, &layout),
-                None => render(&self.view(), &layout).map(|canvas| (canvas, (layout.width, layout.height))),
+                None => render_with(&self.view(), &layout, &self.side()).map(|canvas| (canvas, (layout.width, layout.height))),
             }
         } else {
             None
@@ -2761,6 +3008,384 @@ impl Menu {
             let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
             list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
         }
+    }
+}
+
+/// JustCity: the menu as the drawer shows it (`menu_drawer.rs`, egui): what it is told to
+/// show, and what its mouse does to the menu. The keyboard and the pad are [`Menu::frame`]'s,
+/// as before: they move the row picked, and the drawer shows it.
+impl Menu {
+    /// Whether the drawer is the menu's face: not with `DARNER_MENU_OLD=1`, nor once its
+    /// painter failed (the old box is shown then).
+    fn drawer_on(&self) -> bool {
+        static OLD: OnceLock<bool> = OnceLock::new();
+        !cfg!(test) && !self.ui.failed && !*OLD.get_or_init(|| std::env::var_os("DARNER_MENU_OLD").is_some_and(|v| v == "1"))
+    }
+
+    /// A key binding waits for its key: the mouse is that key's, not the drawer's.
+    fn waiting_for_a_key(&self) -> bool {
+        self.binds.as_ref().is_some_and(|b| b.waiting.is_some())
+    }
+
+    /// Which list is shown and the row picked on it.
+    fn drawer_at(&self) -> (u8, usize) {
+        if self.picking {
+            (1, self.import_at)
+        } else if let Some(b) = &self.binds {
+            (2, b.at)
+        } else {
+            (0, self.at)
+        }
+    }
+
+    /// The frame rate for the drawer's header.
+    fn drawer_fps() -> String {
+        let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+        if fps > 0.0 { format!("FPS {fps:.1}") } else { String::new() }
+    }
+
+    /// What the drawer shows now: the same rows, values and texts as [`Menu::view`], each row
+    /// with the control that fits its values.
+    fn drawer_model(&self) -> drawer::Model {
+        use drawer::{Control, RowModel, Tone};
+        let turkish = tr("ON") != "ON";
+        let say = |text: &str| drawer::pretty(tr(text), turkish);
+        let view = self.view();
+        let about = view.about.iter().map(|line| tr(line)).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
+        let mut m = drawer::Model {
+            about: drawer::pretty(&about, turkish),
+            about_colour: view.about_colour,
+            note: say(&view.note),
+            hint: format!("{}  \u{b7}  {}", say(view.hint), say(view.help)),
+            lead: view.lead.map(say),
+            fps: Self::drawer_fps(),
+            words: (say("OFF"), say("ON")),
+            ..drawer::Model::default()
+        };
+        let line = |id: usize, label: String| RowModel { id, label, badge: None, modified: false, dim: false, control: Control::None };
+        if self.picking {
+            m.title = say(view.title);
+            m.rows = self.imports.iter().enumerate().map(|(i, name)| line(i, shown_name(name))).collect();
+            m.rows.push(line(self.imports.len(), say(PICK_BACK)));
+            m.at = Some(self.import_at);
+            return m;
+        }
+        if let Some(b) = &self.binds {
+            m.title = say(view.title);
+            for (i, (name, label)) in binds::ROWS.iter().enumerate() {
+                let value = b.value(name);
+                let control = if *name == binds::SENSITIVITY {
+                    Control::Stepper(value)
+                } else if b.waiting.is_some() && b.at == i {
+                    Control::Text(say("PRESS A KEY"), Tone::Warn)
+                } else {
+                    Control::Button(if value.is_empty() { say("NONE") } else { value })
+                };
+                m.rows.push(RowModel { control, ..line(i, say(label)) });
+            }
+            m.rows.push(line(binds::ROWS.len(), say(BINDS_BACK)));
+            m.at = Some(b.at);
+            return m;
+        }
+        let side = self.side();
+        m.tabs = side.tabs.iter().map(|tab| say(tab)).collect();
+        m.tab = side.current;
+        m.tab_focus = ITEMS.get(self.at).is_some_and(|i| i.var == PAGE);
+        m.at = Some(self.at);
+        let snap = self.on_cheats().then(page::Snap::take);
+        for row in self.rows() {
+            if let Some(i) = row.checked_sub(CHEAT0) {
+                let (Some(snap), Some(entry)) = (&snap, page::ROWS.get(i)) else { continue };
+                let (value, tone, _) = self.cheat.shown(i, snap);
+                let mut r = line(row, say(entry.label));
+                r.control = if tone == page::Tone::Missing {
+                    r.dim = true;
+                    Control::Text(say(&value), Tone::Dim)
+                } else {
+                    match entry.id.kind() {
+                        page::Kind::Toggle => Control::Toggle { on: tone == page::Tone::On, to: None },
+                        page::Kind::Action => Control::Button(say("DO IT")),
+                        page::Kind::Pick => {
+                            let (options, at) = self.cheat.options(i, snap);
+                            match entry.id {
+                                page::Id::Traffic | page::Id::Peds => Control::Segments { options: options.iter().map(|o| say(o)).collect(), at: Some(at) },
+                                page::Id::Hour => Control::Slider { options, at, button: Some(say("DO IT")) },
+                                _ => Control::Combo { shown: options.get(at).cloned().unwrap_or_default(), options, at: Some(at), button: Some((say("DO IT"), true)) },
+                            }
+                        }
+                    }
+                };
+                m.rows.push(r);
+            } else if let Some(item) = ITEMS.get(row) {
+                // (The pages are the tabs.)
+                if item.var == PAGE {
+                    continue;
+                }
+                let value = &self.values[row];
+                let mut r = line(row, say(item.label));
+                r.modified = self.started.get(row).is_some_and(|started| started != value);
+                r.badge = live(item).then(|| say("LIVE"));
+                let listed = item.values();
+                // A value set by hand that the list lacks stands after it, as in `Menu::change`.
+                let own = self.launched.get(row).filter(|v| index_of(item, v).is_none());
+                let mut options: Vec<String> = listed.iter().map(|(_, shown)| say(shown)).collect();
+                if let Some(own) = own {
+                    options.push(if own.is_empty() { say("NOT SET") } else { own.to_ascii_uppercase() });
+                }
+                let now = index_of(item, value).or_else(|| (own == Some(value)).then_some(listed.len()));
+                let on_at = listed.iter().position(|(_, shown)| *shown == "ON");
+                let off_at = listed.iter().position(|(_, shown)| *shown == "OFF");
+                let numbers = listed.iter().filter(|(_, shown)| shown.starts_with(|c: char| c.is_ascii_digit())).count();
+                r.control = if item.var == BINDS {
+                    Control::Button(say("OPEN"))
+                } else if item.var == PRESET {
+                    let pick = self.preset_pick.as_deref();
+                    let at = listed.iter().position(|(v, _)| *v == pick.unwrap_or(value.as_str()));
+                    Control::Combo { shown: at.and_then(|a| options.get(a)).cloned().unwrap_or_default(), options, at, button: Some((say("DO IT"), pick.is_some())) }
+                } else if let (None, 2, Some(on_at), Some(off_at)) = (own, listed.len(), on_at, off_at) {
+                    Control::Toggle { on: now == Some(on_at), to: Some((on_at, off_at)) }
+                } else if options.len() >= 5 && numbers + 1 >= listed.len() {
+                    Control::Slider { options, at: now.unwrap_or(0), button: None }
+                } else if options.len() <= 4 && options.iter().map(|o| o.chars().count()).sum::<usize>() <= 26 {
+                    Control::Segments { options, at: now }
+                } else {
+                    Control::Combo { shown: now.and_then(|n| options.get(n)).cloned().unwrap_or_else(|| say(&shown_value(item, value))), options, at: now, button: None }
+                };
+                m.rows.push(r);
+            } else {
+                // The tools are rows of their page; closing and saving stand at the bottom.
+                let action = row - ITEMS.len();
+                if action >= CLOSE {
+                    m.foot.push((row, say(ACTIONS[action]), action == SAVE_RESTART));
+                } else {
+                    m.rows.push(line(row, say(ACTIONS[action])));
+                }
+            }
+        }
+        m
+    }
+
+    /// The pointer moved onto row `id`: it is the row picked.
+    fn drawer_hover(&mut self, id: usize) {
+        let changed = if self.picking {
+            id <= self.imports.len() && std::mem::replace(&mut self.import_at, id) != id
+        } else if let Some(b) = self.binds.as_mut() {
+            id <= binds::ROWS.len() && std::mem::replace(&mut b.at, id) != id
+        } else {
+            self.rows().contains(&id) && std::mem::replace(&mut self.at, id) != id
+        };
+        if changed && [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
+            self.note.clear();
+        }
+    }
+
+    /// A press on row `id` or on its button: what Enter does on it. A preload, a clearing or
+    /// an import starts only at the second press on the same row.
+    fn drawer_press(&mut self, id: usize) {
+        let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
+        if confirmed {
+            self.note.clear();
+        }
+        if self.picking {
+            if id > self.imports.len() {
+                return;
+            }
+            let same = std::mem::replace(&mut self.import_at, id) == id;
+            self.activate_pick(confirmed && same);
+        } else if let Some(b) = self.binds.as_mut() {
+            if id > binds::ROWS.len() {
+                return;
+            }
+            b.at = id;
+            if id == binds::ROWS.len() {
+                self.binds = None;
+                self.note.clear();
+            } else if let Some((name, label)) = binds::ROWS.get(id)
+                && *name != binds::SENSITIVITY
+            {
+                b.listen();
+                self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+            }
+        } else if self.rows().contains(&id) {
+            let same = std::mem::replace(&mut self.at, id) == id;
+            if let Some(i) = id.checked_sub(CHEAT0) {
+                self.cheat_input(i, 0);
+            } else if let Some(item) = ITEMS.get(id) {
+                if item.var == BINDS {
+                    match binds::Binds::open() {
+                        Some(b) => {
+                            self.binds = Some(b);
+                            self.note.clear();
+                        }
+                        None => BINDS_OFF.clone_into(&mut self.note),
+                    }
+                } else if item.var == PRESET {
+                    if self.apply_picked_preset() {
+                        self.save();
+                        if self.value(PRESET) != "custom" {
+                            PRESET_DONE.clone_into(&mut self.note);
+                        }
+                    }
+                } else {
+                    self.change_and_save(id, 1);
+                }
+            } else {
+                self.activate_action(id - ITEMS.len(), confirmed && same);
+            }
+        }
+    }
+
+    /// Option `at` of row `id` was picked on its switch, segments, slider or list.
+    fn drawer_set(&mut self, id: usize, at: usize) {
+        if self.picking || self.binds.is_some() || !self.rows().contains(&id) {
+            return;
+        }
+        self.at = id;
+        if let Some(i) = id.checked_sub(CHEAT0) {
+            crate::cheats::set_cheats_enabled(true);
+            self.cheat.pick(i, at, &page::Snap::take());
+            self.note.clear();
+            return;
+        }
+        let Some(item) = ITEMS.get(id) else { return };
+        let listed = item.values();
+        if item.var == PRESET {
+            // Only picked: the row's button applies it (`Menu::pick_preset` says why).
+            let Some((name, _)) = listed.get(at) else { return };
+            self.preset_pick = (*name != self.values[id]).then(|| (*name).to_owned());
+            self.note.clear();
+            if self.preset_pick.is_some() {
+                PRESET_ASK.clone_into(&mut self.note);
+            }
+            return;
+        }
+        // The same places as `Menu::change` counts: the list, then a value set by hand.
+        let own = self.launched.get(id).is_some_and(|v| index_of(item, v).is_none());
+        if at >= listed.len() + usize::from(own) {
+            return;
+        }
+        let now = index_of(item, &self.values[id]).or_else(|| (own && self.launched.get(id) == Some(&self.values[id])).then_some(listed.len()));
+        let (now, stepped) = match now {
+            Some(now) => (now, false),
+            None => {
+                self.change(id, 1);
+                (0, true)
+            }
+        };
+        if at != now {
+            self.change_and_save(id, at as isize - now as isize);
+        } else if stepped {
+            self.save();
+        }
+    }
+
+    /// An arrow of row `id` was pressed.
+    fn drawer_step(&mut self, id: usize, step: isize) {
+        if let Some(b) = self.binds.as_mut() {
+            if binds::ROWS.get(id).is_some_and(|(name, _)| *name == binds::SENSITIVITY) {
+                b.at = id;
+                self.note = match b.sensitivity(step) {
+                    Some(v) => format!("MOUSE SENSITIVITY: {v}"),
+                    None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                };
+            }
+        } else if !self.picking && self.rows().contains(&id) {
+            self.at = id;
+            if let Some(i) = id.checked_sub(CHEAT0) {
+                self.cheat_input(i, step);
+            } else if id < ITEMS.len() {
+                self.change_and_save(id, step);
+            }
+        }
+    }
+
+    /// What the mouse did on the drawer, done to the menu.
+    fn drawer_acts(&mut self, acts: Vec<drawer::Act>) {
+        use drawer::Act;
+        for act in acts {
+            if !Self::open() || self.waiting_for_a_key() {
+                break;
+            }
+            match act {
+                Act::Tab(tab) => {
+                    if !self.picking && self.binds.is_none() {
+                        self.go_page(tab);
+                    }
+                }
+                Act::Hover(id) => self.drawer_hover(id),
+                Act::Press(id) => self.drawer_press(id),
+                Act::Set(id, at) => self.drawer_set(id, at),
+                Act::Step(id, step) => self.drawer_step(id, step),
+            }
+            self.changed = true;
+        }
+    }
+
+    /// The drawer is given up for this run: the old box is the menu from now on.
+    fn drawer_gone(&mut self) -> bool {
+        self.ui.failed = true;
+        self.ui.model = None;
+        self.ui.painter = None;
+        self.changed = true;
+        false
+    }
+
+    /// Records the drawer onto `back` (in the copy-destination state, and left in it) and
+    /// takes what the mouse did on it. Whether it was drawn: if not, the old box is.
+    fn draw_drawer(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, size: (u32, u32), format: DXGI_FORMAT) -> bool {
+        // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        if self.ui.painter.is_none() {
+            match drawer::Painter::new(&host.device) {
+                Ok(painter) => self.ui.painter = Some(painter),
+                Err(error) => {
+                    tracing::warn!(%error, "settings menu: no painter for the drawer; the old box is shown");
+                    return self.drawer_gone();
+                }
+            }
+        }
+        // A row the keyboard or the pad picked since the last picture is scrolled to.
+        let scroll_to = self.ui.last_at != Some(self.drawer_at());
+        if std::mem::take(&mut self.changed) || self.ui.model.is_none() {
+            self.ui.model = Some(self.drawer_model());
+        }
+        let input = drawer::Input {
+            pointer: if self.waiting_for_a_key() { None } else { self.cursor().map(|(x, y)| (x as f32, y as f32)) },
+            clicks: std::mem::take(&mut self.ui.clicks),
+            // SAFETY: a plain query of a button's state.
+            held: unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0,
+            wheel: std::mem::take(&mut self.ui.wheel),
+        };
+        let ui = &mut self.ui;
+        let (Some(model), Some(painter)) = (ui.model.as_mut(), ui.painter.as_mut()) else { return false };
+        let fps = Self::drawer_fps();
+        if model.fps != fps {
+            model.fps = fps;
+        }
+        let out = ui.drawer.get_or_insert_with(drawer::Drawer::new).run(model, size, &input, scroll_to);
+        painter.set_textures(host, list, &out.textures);
+        // SAFETY: an open list and the live back buffer, which is in the copy-destination
+        // state here and is put back into it.
+        let painted = unsafe {
+            crate::barstat::rb(&list.list, &[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            let painted = painter.paint(host, list, back, format, size, out.pixels_per_point, &out.primitives);
+            crate::barstat::rb(&list.list, &[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            painted
+        };
+        painter.free_textures(list, &out.textures);
+        let lettered = painter.has_textures();
+        if let Err(error) = painted {
+            tracing::warn!(%error, "settings menu: the drawer was not drawn; the old box is shown");
+            return self.drawer_gone();
+        }
+        if !lettered {
+            tracing::warn!("settings menu: the drawer has no font on the card; the old box is shown");
+            return self.drawer_gone();
+        }
+        self.drawer_acts(out.acts);
+        self.ui.last_at = Some(self.drawer_at());
+        true
     }
 }
 
@@ -2998,7 +3623,7 @@ mod tests {
         Menu {
             launched: started.clone(), started, values, at: 0, note: String::new(), changed: true, painted: None,
             buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false,
-            binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None,
+            binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default(),
         }
     }
 
@@ -3093,7 +3718,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "DARNER_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -3149,7 +3774,7 @@ mod tests {
         assert_eq!(shown_value(&ITEMS[row], ""), "OFF");
         assert!(live(&ITEMS[row]));
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         turn_to(&mut menu, "picture");
         assert!(menu.rows().contains(&row));
         for (value, expected) in [("0.2", 0.2), ("0.35", 0.35), ("0.5", 0.5), ("0.7", 0.7), ("1", 1.0), ("0", 0.0)] {
@@ -3247,7 +3872,7 @@ mod tests {
             std::env::remove_var("DARNER_MENU_FILE");
             std::env::set_var("DARNER_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "DARNER_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -3295,7 +3920,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -3397,7 +4022,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -3462,7 +4087,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -3609,7 +4234,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         menu.started = menu.values.clone();
         // (Not PRESETS, the row at 0: that one stops at its ends.)
         let row = ITEMS.iter().position(|i| i.var == "DARNER_PANEL_SEE").expect("in the menu");
@@ -3624,7 +4249,7 @@ mod tests {
 
     #[test]
     fn a_value_set_by_hand_stays_in_the_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         let ambient = ITEMS.iter().position(|i| i.var == "DARNER_AMBIENT").expect("in the menu");
         let listed = ITEMS[ambient].values;
         for own in ["1.5", "constant:0.25"] {
@@ -3670,7 +4295,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "my save ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default() };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -3737,8 +4362,72 @@ mod tests {
             picking: false,
             binds: None,
             backbuffer: (1920, 1080),
-            last_cursor: None, preset_pick: None,
+            last_cursor: None, preset_pick: None, tab_hover: None, cheat: page::Picks::new(), cheat_tick: None, ui: drawer::Front::default(),
         }
+    }
+
+    /// JustCity: every page as the drawer is told to show it: its tab is the one picked, it
+    /// has rows, closing and saving stand at the bottom, and no row is the PAGE row (the
+    /// pages are the tabs). Each is drawn on the card too (skipped without a device;
+    /// `DARNER_DRAWER_SHOT` writes the pictures, `menu_drawer.rs`).
+    #[test]
+    fn the_drawer_shows_every_page() {
+        let _env = test_env_lock();
+        let mut menu = blank_menu();
+        let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
+        for (tab, (name, _)) in ITEMS[page].values.iter().enumerate() {
+            menu.go_page(tab);
+            let m = menu.drawer_model();
+            assert_eq!(m.tab, Some(tab), "{name}");
+            assert_eq!(m.tabs.len(), ITEMS[page].values.len());
+            assert!(!m.rows.is_empty(), "{name} has rows");
+            assert!(m.rows.iter().all(|r| r.id != page), "{name}");
+            assert_eq!(m.foot.len(), ACTIONS.len() - CLOSE, "{name}");
+            assert!(m.at.is_some_and(|at| m.rows.iter().any(|r| r.id == at)), "{name}: the row picked is shown");
+            assert!(!m.about.is_empty(), "{name}");
+            drawer::tests::on_card(&m, name);
+        }
+        // The lists that have no tabs.
+        menu.picking = true;
+        let m = menu.drawer_model();
+        assert!(m.tabs.is_empty() && !m.title.is_empty() && m.rows.len() == 1);
+        menu.picking = false;
+        menu.binds = Some(binds::Binds::of("MoveUp=W\r\nSensitivity=0.135\r\n"));
+        let m = menu.drawer_model();
+        assert_eq!(m.rows.len(), binds::ROWS.len() + 1);
+        drawer::tests::on_card(&m, "binds");
+    }
+
+    /// The drawer's mouse does to the menu what the keys do: a list's option is set and
+    /// saved as the row's value, a preset is only picked until its button is pressed, and a
+    /// preload starts only at the second press on the same row.
+    #[test]
+    fn the_drawers_mouse_changes_the_menu() {
+        with_temp_settings_file(|_| {
+            let mut menu = blank_menu();
+            crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+            let dlss = ITEMS.iter().position(|i| i.var == DLSS).unwrap();
+            menu.go_page(0);
+            menu.drawer_acts(vec![drawer::Act::Set(dlss, 2)]);
+            assert_eq!((menu.at, menu.values[dlss].as_str()), (dlss, ITEMS[dlss].values[2].0));
+            let preset = ITEMS.iter().position(|i| i.var == PRESET).unwrap();
+            menu.drawer_acts(vec![drawer::Act::Set(preset, 3)]);
+            assert_eq!(menu.preset_pick.as_deref(), Some(ITEMS[preset].values[3].0));
+            assert_eq!(menu.values[preset], ITEMS[preset].values[0].0, "not applied before its button");
+            menu.drawer_acts(vec![drawer::Act::Press(preset)]);
+            assert_eq!(menu.values[preset], ITEMS[preset].values[3].0);
+            // A row of another page is not there to press.
+            let tools = ITEMS[ITEMS.iter().position(|i| i.var == PAGE).unwrap()].values.iter().position(|(v, _)| *v == "tools").unwrap();
+            let preload = ITEMS.len() + PRELOAD;
+            menu.drawer_acts(vec![drawer::Act::Press(preload)]);
+            assert!(menu.note != CONFIRM_PRELOAD);
+            menu.drawer_acts(vec![drawer::Act::Tab(tools), drawer::Act::Press(preload)]);
+            assert_eq!(menu.note, CONFIRM_PRELOAD);
+            // The pointer on another row takes the question back.
+            menu.drawer_acts(vec![drawer::Act::Hover(ITEMS.len() + CLEAR)]);
+            assert!(menu.note.is_empty());
+            crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+        });
     }
 
     /// A point of the box in a picture of `width` x `height`: in the middle of its text line
@@ -4170,7 +4859,7 @@ mod tests {
     /// every line under the list across the box.
     fn assert_fits(view: &View, layout: &Layout, m: &mut Measure) {
         let l = layout;
-        let (pct, right) = (l.pct, (l.width - l.pad) as i32);
+        let (pct, right) = (l.pct, (l.width - l.edge) as i32);
         let inner = right - l.pad as i32;
         let row = Face::mono(l.row_px, true);
         let foot = Face::mono(l.foot_px, false);
@@ -4194,6 +4883,10 @@ mod tests {
                 }
                 Row::Bind { label, .. } => {
                     assert!(l.label_x as i32 + m.width(label, row) + space <= l.value_x as i32, "{label} runs into its keys at {pct}%");
+                }
+                Row::Cheat { label, value, .. } => {
+                    assert!(l.label_x as i32 + m.width(label, row) + space <= l.value_x as i32, "{label} runs into its value at {pct}%");
+                    assert!(l.step_x as i32 + m.width(value, row) + m.width(" >", row) <= right, "{label}: {value} at {pct}%");
                 }
                 Row::Line { text, .. } => {
                     assert!(l.label_x as i32 + m.width(text, row) <= right, "{text} at {pct}%");
@@ -4229,7 +4922,7 @@ mod tests {
             assert!(l.row_x0 < l.label_x && l.label_x < l.value_x && l.value_x < l.step_x && l.step_x < l.row_x1 && l.row_x1 < l.width);
         }
         // The size at 100%, and that a smaller scale than the box can get keeps its size.
-        assert_eq!((Layout::new(100).width, Layout::new(100).height), (676, 592));
+        assert_eq!((Layout::new(100).width, Layout::new(100).height), (844, 592));
         assert_eq!((Layout::new(50).width, Layout::new(50).height), (Layout::new(73).width, Layout::new(73).height));
         assert!(Layout::new(50).row_px < Layout::new(73).row_px);
     }
@@ -4248,12 +4941,12 @@ mod tests {
                     .map(|(_, shown)| Row::Setting { label: item.label, value: (*shown).to_owned(), colour: theme::TEXT, mark: if item.var == PAGE { "" } else { "*LIVE" } })
                     .collect();
                 for rows in rows.chunks(ROWS) {
-                    let view = View { title: TITLE, hint: "", help: "", lead: None, rows: rows.to_vec(), picked: None, about: [""; 3], about_colour: theme::CYAN, note: String::new() };
+                    let view = View { title: TITLE, hint: "", help: "", lead: None, rows: rows.to_vec(), picked: None, about: [""; 3], about_colour: theme::ORANGE, note: String::new() };
                     assert_fits(&view, &l, &mut m);
                 }
             }
             let actions: Vec<Row> = ACTIONS.iter().map(|a| Row::Line { text: (*a).to_owned(), colour: theme::TEXT, strong: true }).collect();
-            let view = View { title: TITLE, hint: "", help: "", lead: Some(PICK_NONE), rows: actions, picked: None, about: [""; 3], about_colour: theme::CYAN, note: String::new() };
+            let view = View { title: TITLE, hint: "", help: "", lead: Some(PICK_NONE), rows: actions, picked: None, about: [""; 3], about_colour: theme::ORANGE, note: String::new() };
             assert_fits(&view, &l, &mut m);
         }
     }
@@ -4291,7 +4984,7 @@ mod tests {
             assert_eq!((setting_step(&l, l.value_x), setting_step(&l, l.step_x - 1), setting_step(&l, l.step_x)), (-1, -1, 1));
             // The border goes round the box, under the coloured bar on top.
             assert_eq!(picked.pixel(0, 0), theme::PINK);
-            assert_eq!(picked.pixel(l.width - 1, 0), theme::CYAN);
+            assert_eq!(picked.pixel(l.width - 1, 0), theme::ORANGE);
             assert_eq!(picked.pixel(0, l.height - 1), theme::BORDER);
             assert_eq!(picked.pixel(l.width - 1, l.height / 2), theme::BORDER);
         }
@@ -4343,7 +5036,7 @@ mod tests {
         let mut menu = blank_menu();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (preset, page) = (at(PRESET), at(PAGE));
-        let mut on_a_page = vec![0u32; ITEMS.len() + ACTIONS.len()];
+        let mut on_a_page = vec![0u32; ITEMS.len() + ACTIONS.len() + page::ROWS.len()];
         for (name, shown) in ITEMS[page].values {
             assert_eq!(menu.values[page], *name);
             menu.at = page;
@@ -4351,7 +5044,8 @@ mod tests {
             assert_eq!(&rows[..2], &[preset, page]);
             let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES));
             let actions = (0..ACTIONS.len()).filter(|&a| *name == "tools" || a >= CLOSE).map(|a| ITEMS.len() + a);
-            assert_eq!(rows, settings.chain(actions).collect::<Vec<_>>(), "{name}");
+            let cheats = (0..page::ROWS.len()).filter(|_| *name == "cheats").map(|i| CHEAT0 + i);
+            assert_eq!(rows, settings.chain(cheats).chain(actions).collect::<Vec<_>>(), "{name}");
             rows.iter().for_each(|&r| on_a_page[r] += 1);
             // The view shows those rows by their names, the page's own name on the PAGE row.
             let view = menu.view();
@@ -4361,6 +5055,7 @@ mod tests {
             for (drawn, &row) in view.rows.iter().zip(&menu.main_visible_rows()) {
                 match (drawn, ITEMS.get(row)) {
                     (Row::Setting { label, .. }, Some(item)) => assert_eq!(*label, item.label),
+                    (Row::Cheat { label, .. }, None) if row >= CHEAT0 => assert_eq!(*label, page::ROWS[row - CHEAT0].label),
                     (Row::Line { text, .. }, None) => assert_eq!(text, ACTIONS[row - ITEMS.len()]),
                     (drawn, _) => panic!("row {row} is drawn as {drawn:?}"),
                 }
@@ -4379,7 +5074,7 @@ mod tests {
         assert_eq!(menu.values[page], ITEMS[page].values[0].0, "a full turn comes back to the first page");
         let pages = ITEMS[page].values.len() as u32;
         for (row, &count) in on_a_page.iter().enumerate() {
-            let everywhere = row == preset || row == page || row >= ITEMS.len() + CLOSE;
+            let everywhere = row == preset || row == page || (row >= ITEMS.len() + CLOSE && row < CHEAT0);
             // (Blank, the console is Series X: the Series S sizes are left out.)
             let want = if ITEMS.get(row).is_some_and(|i| i.var == S_RES) { 0 } else if everywhere { pages } else { 1 };
             assert_eq!(count, want, "row {row}");
@@ -4510,7 +5205,7 @@ mod tests {
             assert_eq!(long.pixel(0, height - 1), theme::BORDER);
             assert_eq!(long.pixel(wide.0 - 1, height / 2), theme::BORDER);
             assert_eq!(long.pixel(wide.0, height / 2), theme::BG);
-            assert!((0..wide.0).any(|x| (0..height).any(|y| long.pixel(x, y) == theme::CYAN)), "no text at {pct}%");
+            assert!((0..wide.0).any(|x| (0..height).any(|y| long.pixel(x, y) == theme::ORANGE)), "no text at {pct}%");
             let (_, cut) = render_pill(&"W".repeat(200), &l).expect("a picture");
             assert_eq!(cut.0, room);
         }

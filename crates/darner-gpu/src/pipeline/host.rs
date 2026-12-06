@@ -1809,7 +1809,7 @@ mod tests {
             unsafe {
                 list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                 list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
-                crate::draw::vrs_own_pass(list);
+                crate::draw::vrs_own_pass(&list);
                 list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
@@ -2741,7 +2741,7 @@ mod tests {
         let rtv = host.rtv(Some(&rt), None);
         // SAFETY: open command list and live RTV.
         unsafe {
-            crate::draw::vrs_own_pass(list);
+            crate::draw::vrs_own_pass(&list);
             list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,

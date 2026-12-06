@@ -335,8 +335,24 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "369cbe906ea72764"
                 | HEAD_BLEND_SHAPE_MAP
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+            || ONE_TIME_LUTS.contains(&s.hash.as_str())
     })
 }
+
+/// The title's one-time env BRDF / area light / hair phase LUT integration passes. Ported
+/// from larp (gamingwithhomie/larp c048b3a, its issue #335, GPL-3.0-or-later), which never
+/// drops them for a frame's budget: dropped once, their targets stay zeroed for the run
+/// (black skin, crushed interiors). Here they are first-scene producers ([`scene_input`]):
+/// made at creation, waited for as passes over the screen, and never dropped while the
+/// driver compiles them (`DARNER_COMPILE_DROP`).
+const ONE_TIME_LUTS: [&str; 6] = [
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
 
 /// The compute program that builds the heads' blend-shape map ([`scene_input`]).
 const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";

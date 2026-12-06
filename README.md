@@ -14,7 +14,10 @@ are kept: [LICENSE](LICENSE), [CREDITS.md](CREDITS.md).
 > to run it you need the Xbox Series folder of **your own legal copy** of the game (the folder with
 > `game_scarlett_master.exe`). Do not ask for or share game files, keys, or links to them.
 
-Discord: <https://discord.gg/qUA6ZFEKzE> · Support the project: <https://buymeacoffee.com/justnowaaac>
+- **Fluxer:** <https://fluxer.gg/i57fqQoA>
+- **Discord:** <https://discord.gg/qUA6ZFEKzE>
+- **Support the project:** <https://buymeacoffee.com/justnowaaac>
+- **Releases:** <https://github.com/JustNowaa/JustCity/releases>
 
 ## What it does
 

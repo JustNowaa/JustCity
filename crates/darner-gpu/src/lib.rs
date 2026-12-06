@@ -84,6 +84,8 @@ mod gpudetile;
 mod heap_marks;
 #[cfg(windows)]
 pub mod heap_hooks;
+/// JustCity: what the F1 menu's cheat page asks of the title side (after ReVIctory's overlay feed).
+pub mod cheats;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -341,6 +343,8 @@ mod upload;
 mod facewatch;
 #[cfg(windows)]
 mod watch;
+#[cfg(windows)]
+pub mod texevents;
 mod askcost;
 #[cfg(windows)]
 mod askfast;

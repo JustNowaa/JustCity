@@ -34,6 +34,19 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 pub mod detail;
 #[cfg(windows)]
+pub mod stream_limits;
+#[cfg(windows)]
+pub mod stream_pump;
+/// JustCity: the title's task-queue function calls ours first (the F1 cheat page).
+pub mod queue_hook;
+/// JustCity: the title's script natives found by their ids, one made to call ours first
+/// (the F1 cheat page's density and clear-area rows; after ViceHook).
+pub mod native_hook;
+#[cfg(windows)]
+pub mod title_code;
+#[cfg(windows)]
+pub mod title_quality;
+#[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;
 pub mod prepare;
@@ -56,6 +69,7 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+pub use tls::{image_tls_index, same_code};
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]

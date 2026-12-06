@@ -163,10 +163,21 @@ impl<W> State<W> {
 
 /// A stand of [`Lane::serve`] from a [`crate::chain::stamp`] (0: not
 /// timed), with the line empty or not: told to the frame chain when it ends.
-struct Idle(u64, bool);
+struct Idle(u64, bool, usize, Instant);
+
+/// JustCity: how long our submitting thread stood, in microseconds since the line before,
+/// by what it stood at: the line empty (the title had given nothing), or a head not free
+/// to go: lists still being translated, a fence, a memory value, several of these, not
+/// known. In every build: the sampling profile of 2026-12-06 (RTX 4050, i5-13500H, 65 ms
+/// a frame) had this thread waiting here 35 % of the time while the title's presenting
+/// thread waited 32 % of its time at the gate below, and no thread was busy more than
+/// half the time; the frame chain's line that tells the two apart is in diagnostics
+/// builds only.
+static STOOD: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 impl Drop for Idle {
     fn drop(&mut self) {
+        STOOD[if self.1 { 0 } else { self.2.min(6) }].fetch_add(self.3.elapsed().as_micros() as u64, Relaxed);
         if self.0 != 0 {
             crate::chain::submit_idle(self.1, crate::chain::stamp().saturating_sub(self.0));
         }
@@ -367,7 +378,15 @@ impl<W: Work> Lane<W> {
                     gaps::change(Change::Park(if state.items.is_empty() { Reason::NoEntries } else { blocked }));
                     let empty = state.items.is_empty();
                     let idle = crate::chain::stamp();
-                    let _idle = Idle(idle, empty);
+                    let at = match blocked {
+                        Reason::Recording => 1,
+                        Reason::Fence => 2,
+                        Reason::Value => 3,
+                        Reason::Mixed => 4,
+                        Reason::Notified => 5,
+                        Reason::Unknown | Reason::NoEntries => 6,
+                    };
+                    let _idle = Idle(idle, empty, at, Instant::now());
                     if empty {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
@@ -938,6 +957,15 @@ fn runs_most() -> usize {
 /// How many presents may be in the line when a present call returns
 /// (`DARNER_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
 /// 0: both are).
+///
+/// JustCity, to try (`DARNER_SUBMIT_FRAMES=2` in the settings file; unmeasured, 1 stays): in
+/// the profile of 2026-12-06 the title's presenting thread stood here 32 % of its time
+/// and its render thread slept 39 % of its time in a wait of its own for that thread,
+/// while our submitting thread stood 35 % of its time with nothing to do: the two sides
+/// take turns instead of working at once. With 2 the title may be a frame further ahead,
+/// so the frame would be the slower side's alone (our thread: 36-50 ms against 65-77);
+/// the cost is a frame more between the stick and the picture, and a frame more of lists,
+/// slots and upload memory held.
 fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| number("DARNER_SUBMIT_FRAMES").unwrap_or(1))
@@ -1159,6 +1187,21 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
+    let stood: Vec<f64> = STOOD.iter().map(|s| s.swap(0, Relaxed) as f64 / 1000.0 / frames).collect();
+    tracing::info!(
+        "our submitting thread stood, per frame: {:.1} ms with the line empty (the title had given nothing), and at a head \
+         not free to go: {:.1} ms lists still being translated, {:.1} a fence, {:.1} a memory value, {:.1} several of \
+         these, {:.1} woken and not yet looking, {:.1} not known; the title's presents may be {} ahead of what is sent \
+         (DARNER_SUBMIT_FRAMES)",
+        stood[0],
+        stood[1],
+        stood[2],
+        stood[3],
+        stood[4],
+        stood[5],
+        stood[6],
+        frames_most()
+    );
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (DARNER_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \

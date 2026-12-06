@@ -727,7 +727,21 @@ fn view_words(view: &View) -> Result<(crate::object::This, [u32; 10]), NoTiny> {
 type Key = (u64, [u32; 4], u32, u32, u32);
 static CACHE: Mutex<Option<std::collections::HashMap<Key, (ID3D12Resource, u64, u64)>>> = Mutex::new(None);
 static CACHE_ORDER: Mutex<std::collections::VecDeque<Key>> = Mutex::new(std::collections::VecDeque::new());
-const CACHE_MOST: usize = 512;
+/// Tiny copies kept (`DARNER_NO_NEUTRAL_CACHE`, 256 to 65,536). It was 512: with 5,000 to
+/// 18,000 slots waiting at once on an RTX 4050 6 GB the copies pushed each other out and
+/// were made again at every look, 144,405 a minute, 27 s of the texture pass in a
+/// three-minute run that fell to 2 fps (JustCity, 2026-12-05).
+fn cache_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("DARNER_NO_NEUTRAL_CACHE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8192).clamp(256, 65536)
+    })
+}
+/// Frames a tiny copy stands without its memory being read again: a waiting slot is asked
+/// about at every look, and each ask read, detiled and hashed the texture's small levels.
+/// The copy stands in for a second or two; what changes under it meanwhile is shown by the
+/// texture itself once its upload has run.
+const TINY_STANDS: u64 = 45;
 
 /// The tiny copy of the texture `view` shows, its view written at `at`
 /// ([`self`] (b)); the resource the slot keeps.
@@ -743,8 +757,175 @@ pub(crate) fn tiny_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<
     made
 }
 
+/// JustCity ([`prior_view`]): slots asked about; shown the copy at the same address; shown the
+/// copy at the address the texture moved from; with no copy at all; then copies found but
+/// refused, by why (the view's format is none a stand-in is made of; the copy is of another
+/// format family; its dimension or shape is not the view's; the card cannot sample the
+/// format); and those of the shown whose view was made in the copy's own format.
+static PRIOR: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// The view of the texture `desc` (all its levels) for a title view of `dimension`, `format`
+/// and `mapping`, and whether it is made in the texture's own format; else why none
+/// (an index into [`PRIOR`]).
+///
+/// A typed copy of the view's format family but not of its format (a BC7 copy made for a
+/// linear view, asked for by an sRGB view of the same memory) is viewed in its own format
+/// (`DARNER_PRIOR_FAMILY=0`: refused, as at first): the right picture, lighter or darker
+/// than it should be until the new copy is uploaded, where the slot showed gray. A copy of
+/// another family holds the bytes read as something else, and is refused.
+fn prior_srv(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    dimension: u32,
+    format: u32,
+    mapping: u32,
+) -> Result<(D3D12_SHADER_RESOURCE_VIEW_DESC, bool), usize> {
+    static FAMILY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !stand_in_format_ok(format) {
+        return Err(4);
+    }
+    let own = desc.Format.0 as u32;
+    let family = crate::resource::family(format);
+    let (format, in_own) = if own == format || own == family {
+        (format, false)
+    } else if crate::resource::family(own) == family
+        && stand_in_format_ok(own)
+        && *FAMILY.get_or_init(|| std::env::var_os("DARNER_PRIOR_FAMILY").is_none_or(|v| v != "0"))
+    {
+        (own, true)
+    } else {
+        return Err(5);
+    };
+    let Some(mut srv) = stand_in_srv(device, desc, dimension, format, mapping) else {
+        const SHADER_LOAD: u32 = 0x100;
+        return Err(if format_support(device, format) & SHADER_LOAD == 0 { 7 } else { 6 });
+    };
+    // Every level the copy has, not the one a tiny copy has.
+    // (The member written is the one `tiny_srv` made for this view dimension.)
+    match srv.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => srv.Anonymous.Texture2D.MipLevels = u32::MAX,
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => srv.Anonymous.Texture2DArray.MipLevels = u32::MAX,
+        D3D12_SRV_DIMENSION_TEXTURE3D => srv.Anonymous.Texture3D.MipLevels = u32::MAX,
+        D3D12_SRV_DIMENSION_TEXTURECUBE => srv.Anonymous.TextureCube.MipLevels = u32::MAX,
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => srv.Anonymous.TextureCubeArray.MipLevels = u32::MAX,
+        _ => {}
+    }
+    Ok((srv, in_own))
+}
+
+/// JustCity (`DARNER_PRIOR_LEVELS=0`: off): a waiting slot of a placed texture shows the
+/// card copy the same memory had under its description before, the right picture at the
+/// levels it had (`crate::resource::prior_copy`), instead of the neutral texture: a tree
+/// whose texture is given more levels no longer turns gray until the new copy is uploaded.
+/// Where the title's streaming moved the texture to other memory
+/// (`crate::texevents::moved_from`, `DARNER_PRIOR_MOVED=1`), the copy at the address it
+/// came from. Nothing is made or read; the view is written at `at` and the copy returned
+/// to be kept.
+pub(crate) fn prior_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DARNER_PRIOR_LEVELS").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let View::Placed(false, resource, desc) = view else {
+        return None;
+    };
+    if resource[0] == 1 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let (dimension, format, mapping) = (desc[1], crate::resource::pc_format(desc[0]), desc[2]);
+    let asked = PRIOR[0].fetch_add(1, Relaxed) + 1;
+    // The first copy a view can be made of; else why the last one looked at had none.
+    let why = std::cell::Cell::new(3usize);
+    let usable = |copy: &ID3D12Resource| {
+        // SAFETY: a plain query.
+        let d = unsafe { copy.GetDesc() };
+        match prior_srv(&host.device, &d, dimension, format, mapping) {
+            Ok(_) => true,
+            Err(w) => {
+                why.set(w);
+                false
+            }
+        }
+    };
+    let found = crate::resource::prior_copy(address, resource, false, &usable).map(|c| (c, 1)).or_else(|| {
+        let from = crate::texevents::moved_from(address)?;
+        crate::resource::prior_copy(from, resource, true, &usable).map(|c| (c, 2))
+    });
+    let shown = found.and_then(|(copy, which)| {
+        // SAFETY: a plain query.
+        let d = unsafe { copy.GetDesc() };
+        let (srv, in_own) = prior_srv(&host.device, &d, dimension, format, mapping).ok()?;
+        // SAFETY: a slot of our heap, a live texture the view was checked against.
+        unsafe { host.device.CreateShaderResourceView(&copy, Some(&srv), at) };
+        PRIOR[which].fetch_add(1, Relaxed);
+        if in_own {
+            PRIOR[8].fetch_add(1, Relaxed);
+        }
+        Some(copy)
+    });
+    if shown.is_none() {
+        PRIOR[why.get()].fetch_add(1, Relaxed);
+    }
+    if asked >= 1024 && asked.is_power_of_two() || asked.is_multiple_of(50_000) {
+        let n = |i: usize| PRIOR[i].load(Relaxed);
+        tracing::info!(
+            "prior levels (DARNER_PRIOR_LEVELS), since the start: {asked} waiting slots of placed textures asked about; {} shown the copy the same memory had at other levels, {} the copy at the address the texture moved from ({} moves noted, DARNER_PRIOR_MOVED), {} of both in the copy's own format (DARNER_PRIOR_FAMILY); {} had no filled copy; copies found but not shown: {} the view's format has no stand-in, {} of another format family, {} of another dimension or shape, {} the card does not sample",
+            n(1),
+            n(2),
+            crate::texevents::moves(),
+            n(8),
+            n(3),
+            n(4),
+            n(5),
+            n(6),
+            n(7)
+        );
+    }
+    shown
+}
+
+/// What names a view for [`MEMO`]: its kind, its resource or address, its words and, of a
+/// placed view, its resource description.
+type MemoKey = (u8, u64, [u32; 10], [u32; 14]);
+
+fn memo_key(view: &View) -> Option<MemoKey> {
+    match view {
+        View::Shader(r, words) if *r != 0 => Some((u8::from(words.is_some()), *r as u64, words.unwrap_or([0; 10]), [0; 14])),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            Some((2, address, desc[..10].try_into().ok()?, *resource))
+        }
+        _ => None,
+    }
+}
+
+/// JustCity: the tiny copy a view was last given, the frame it was made or read in, and what
+/// its stand-in view is made with (dimension, format, mapping). Asked before anything is
+/// worked out of the view ([`TINY_STANDS`]): each draw's table copy asks again about every
+/// waiting slot, and working out the texture's layout and reading its memory each time was
+/// 132 s of a three-minute run at 2 fps (RTX 4050 6 GB, 2026-12-05) with the copies
+/// themselves found made.
+#[allow(clippy::type_complexity)]
+static MEMO: Mutex<Option<std::collections::HashMap<MemoKey, (ID3D12Resource, u64, u32, u32, u32)>>> = Mutex::new(None);
+
 fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resource, NoTiny> {
     use darner_formats::texture::Dimension;
+    let memo = memo_key(view);
+    if let Some(key) = &memo {
+        let now = crate::frame::current();
+        let hit = {
+            let memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+            memo.as_ref().and_then(|m| m.get(key)).filter(|m| now.saturating_sub(m.1) < TINY_STANDS).cloned()
+        };
+        if let Some((tiny, _, dimension, format, mapping)) = hit {
+            let host = crate::host::host().ok_or(NoTiny::NotMade)?;
+            COUNTS.tiny_cached.fetch_add(1, Relaxed);
+            COUNTS.tiny_fresh.fetch_add(1, Relaxed);
+            return if stand_in_view(&host.device, &tiny, dimension, format, mapping, at) { Ok(tiny) } else { Err(NoTiny::View) };
+        }
+    }
     let (this, words) = view_words(view)?;
     let dimension = words[1];
     let volume = dimension == TEXTURE3D;
@@ -784,7 +965,7 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
     // Read already this frame (each draw's table copy asks again): as it was.
     let fresh = {
         let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.as_ref().and_then(|c| c.get(&key)).filter(|(_, _, f)| *f == frame).map(|(t, _, _)| t.clone())
+        cache.as_ref().and_then(|c| c.get(&key)).filter(|(_, _, f)| frame.saturating_sub(*f) < TINY_STANDS).map(|(t, _, _)| t.clone())
     };
     if let Some(tiny) = fresh {
         COUNTS.tiny_cached.fetch_add(1, Relaxed);
@@ -848,7 +1029,7 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
             if cache.insert(key, (t.clone(), digest, frame)).is_none() {
                 let mut order = CACHE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 order.push_back(key);
-                while order.len() > CACHE_MOST {
+                while order.len() > cache_most() {
                     if let Some(old) = order.pop_front() {
                         // (Slots that show it keep it alive.)
                         cache.remove(&old);
@@ -858,6 +1039,14 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
             t
         }
     };
+    if let Some(key) = memo {
+        let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        let memo = memo.get_or_insert_with(Default::default);
+        if memo.len() >= 4 * cache_most() {
+            memo.retain(|_, m| frame.saturating_sub(m.1) < TINY_STANDS);
+        }
+        memo.insert(key, (tiny.clone(), frame, dimension, format, words[2]));
+    }
     if stand_in_view(&host.device, &tiny, dimension, format, words[2], at) { Ok(tiny) } else { Err(NoTiny::View) }
 }
 

@@ -19,6 +19,10 @@ pub fn set_main_image(base: usize) {
         darner_gpu::remote::set_title_image(base as u64, end);
     }
     crate::image_watch::start(base);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::title_cheats::start(base);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::title_natives::start();
 }
 
 /// The `SizeOfImage` of the image mapped at `base`.

@@ -162,7 +162,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
-    ("DARNER_TEXSPK_PASS_MS", "8"),
+    // JustCity: 16 since 2026-12-05. With the file reads and the title's streaming made
+    // faster the pass itself was the late part on a full 6 GB card (textures served a median
+    // of 6 and up to 24 frames after they were due at 8 ms); at 16 the user called driving
+    // fast "very good" (RTX 4050, one run, by eye).
+    ("DARNER_TEXSPK_PASS_MS", "16"),
+    // JustCity: the title's own streaming, as in the same runs: 32 batches of reads in
+    // flight for the console's 16, and four times its caps on a frame's texture job list.
+    ("DARNER_TITLE_STREAM_RING", "32"),
+    ("DARNER_TITLE_TEX_JOB_CAPS", "4"),
     ("DARNER_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
@@ -260,6 +268,27 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_SAMPLED_EVICT", "0"),
     ("DARNER_ALLOCATOR_TRIM", "1"),
     ("DARNER_BUDGET_PACK", "1"),
+    // JustCity (2026-12-06, the card's memory on a 6 GB card that is full while driving:
+    // 4,650 of 4,676 MB, 2,316 MB of buffer tiles and 383 MB of textures left in the PC's
+    // memory). Both are switches that were there, unset; neither is measured in play yet.
+    // Three back buffers while no frame generation is asked for, eight with it as before
+    // (the chain had two before multi-frame generation): the card ledger's "swap-chain"
+    // 68 MB at 1920x1080 (8 of 8.4 MB) becomes 25 MB.
+    ("DARNER_SWAP_BUFFERS", "3"),
+    // The 64 KiB buffers made ahead on the card are kept to twice what a second takes, at
+    // least 64, not 1,024: the ledger's "ahead-store" held 56-63 MB in 900-1,005 buffers
+    // with 897 of 900 not taken for 600 frames (bench c01, 2026-12-04). One taken past
+    // the store is made when asked for, as with an empty store.
+    ("DARNER_AHEAD_CARD_KEEP", "64"),
+    // Not set, to be tried one at a time from the settings file (each can change the
+    // picture or was never run on this PC):
+    // `DARNER_PACK_SMALL=1`: the ledger's "before-twin" 197 MB (3,157 buffers of 64 KiB
+    // for a few hundred bytes of hashes each) becomes ~4 MB (see above: off since the
+    // 2026-12-01 bisect, its part in that fault not known).
+    // `DARNER_DISPLAY_MODE=1920x1080`: the title is told a 3840x2160 display and keeps two
+    // 31.9 MB targets and a 63.8 MB depth texture of that size in use every frame while
+    // the Series S picture is 1920x1080 (c01's ledger): ~96 MB and their fill, if the
+    // title sizes them by the mode (not checked).
     // The set the 2026-11-30 native 1440p route benches ran with (route2,
     // DLAA, every run recorded and checked frame by frame): 15.7 fps without
     // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
@@ -424,7 +453,7 @@ const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "DARNER_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
-const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
+pub(crate) const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 /// Writes the default bindings to `file` if nothing is there, and never over a file that is:
 /// the file is made and opened in one step that fails when it exists (`create_new`), and
@@ -1039,6 +1068,11 @@ fn seed_early_list(home: &Path) {
 /// picture at 720 lines, DLSS quality to 1440p, medium textures, frame generation 2x where the
 /// card has one, mouse and keyboard, and (2026-12-05) the light estimate at 0.8 with its
 /// reflection estimate on. A line of the same name in the player's file wins.
+///
+/// JustCity (2026-12-05): those are the cheapest of everything, tuned on a 6 GB card, and every
+/// tester got them: `DARNER_LOD_SCALE=0.35`, two shadow cascades of 1024, medium textures, where
+/// ReVIctory starts a card of 12 GB with `LOD_SCALE=0.85`, `SMALL_CULL=1.35` and whole textures.
+/// The detail level ([`DETAIL`]) is by the card unless the player's file names one.
 const BASE_MENU: &[(&str, &str)] = &[
     ("DARNER_MENU_RES", "1080to1440"),
     ("DARNER_MENU_CONSOLE", "series-s"),
@@ -1143,8 +1177,10 @@ pub(crate) fn launcher_start() -> Option<LauncherStart> {
     let text = std::fs::read_to_string(&file)
         .or_else(|_| std::fs::read_to_string(home.join("darner-settings.txt")))
         .unwrap_or_default();
-    let mut menu: Vec<(String, String)> = BASE_MENU.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-    menu.extend(parse_menu(&text));
+    let lines = parse_menu(&text);
+    let (vram_mb, ram_gb) = crate::launcher_ui::card_and_ram();
+    let mut menu = base_menu(&lines, vram_mb, ram_gb);
+    menu.extend(lines);
     let pipelines = launcher_pipelines(&home);
     let book = pipelines.join("known-pipelines.bin").is_file();
     let mark = std::fs::read_to_string(pipelines.join(PREPARED_MARK)).ok();
@@ -1205,6 +1241,83 @@ pub(crate) fn save_menu(file: &Path, changes: &[(&str, &str)]) -> std::io::Resul
     std::fs::write(file, with_menu_lines(&text, changes))
 }
 
+/// The launcher's and the file's detail level: `performance` (the play settings as they are),
+/// `balanced` or `quality`; empty or absent: by the card's memory ([`detail_auto`]).
+pub(crate) const DETAIL: &str = "DARNER_MENU_DETAIL";
+/// The level a start runs with, worked out by [`base_menu`] (never saved).
+const DETAIL_NOW: &str = "DARNER_MENU_DETAIL_NOW";
+/// The title's detail switches the play settings hold at their cheapest.
+const DETAIL_KEYS: [&str; 13] = [
+    "DARNER_LOD_SCALE",
+    "DARNER_SMALL_CULL",
+    "DARNER_VEHICLE_LOD_BIAS",
+    "DARNER_SHADOW_CASCADES",
+    "DARNER_LOW_SHADOWS",
+    "DARNER_GRASS_SHADOWS",
+    "DARNER_SHADOW_EXTRAS",
+    "DARNER_LOW_VOLUMETRIC",
+    "DARNER_VOLUMETRIC_QUALITY",
+    "DARNER_TREE_TESS",
+    "DARNER_TREE_QUALITY",
+    "DARNER_FOLIAGE_TIER",
+    "DARNER_TESS_LOW",
+];
+
+/// The detail level of a card with `vram_mb` of its own memory (0: not known).
+pub(crate) fn detail_auto(vram_mb: u64) -> &'static str {
+    match vram_mb {
+        11_000.. => "quality",
+        7_000.. => "balanced",
+        _ => "performance",
+    }
+}
+
+/// The settings a start has before the player's file: [`BASE_MENU`], with the detail level
+/// of the file (`file`, its lines) or of the card. Above `performance` textures are whole
+/// (`DARNER_TEXTURE_QUALITY=full`); at `quality` on a PC of 30 GB or more the picture is the
+/// Series X one. A line of the same name in the file still wins: these come before it.
+pub(crate) fn base_menu(file: &[(String, String)], vram_mb: u64, ram_gb: u64) -> Vec<(String, String)> {
+    let mut menu: Vec<(String, String)> = BASE_MENU.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let asked = file
+        .iter()
+        .rev()
+        .find(|(k, _)| k == DETAIL)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| ["performance", "balanced", "quality", "highest"].contains(v));
+    let level = asked.unwrap_or_else(|| detail_auto(vram_mb));
+    if level != "performance" {
+        menu.push(("DARNER_TEXTURE_QUALITY".to_owned(), "full".to_owned()));
+    }
+    // `highest`: the Series X picture whatever the PC (the launcher writes its other rows,
+    // `launcher_ui::changes`).
+    if level == "highest" || level == "quality" && ram_gb >= 30 {
+        menu.push(("DARNER_MENU_CONSOLE".to_owned(), "series-x".to_owned()));
+    }
+    menu.push((DETAIL_NOW.to_owned(), level.to_owned()));
+    menu
+}
+
+/// The detail level's part of the play settings (`s`), before the file's own lines.
+fn apply_detail(s: &mut BTreeMap<String, String>, level: Option<&str>) {
+    match level {
+        Some("balanced") => {
+            // ReVIctory's PC preset (`launcher/choices.rs` `PC_QUALITY`, GPL-3.0-or-later).
+            s.insert("DARNER_LOD_SCALE".to_owned(), "0.85".to_owned());
+            s.insert("DARNER_SMALL_CULL".to_owned(), "1.35".to_owned());
+            for k in ["DARNER_VEHICLE_LOD_BIAS", "DARNER_SHADOW_CASCADES", "DARNER_LOW_SHADOWS"] {
+                s.remove(k);
+            }
+        }
+        Some("quality" | "highest") => {
+            // The title's own detail.
+            for k in DETAIL_KEYS {
+                s.remove(k);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
@@ -1252,6 +1365,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .unwrap_or(o.fps);
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    if !ultra {
+        apply_detail(&mut s, saved(DETAIL_NOW));
+    }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
@@ -2180,8 +2296,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("{line}");
     }
     // JustCity: its own picture settings first (BASE_MENU); every line the player's file has wins.
-    let mut menu: Vec<(String, String)> = BASE_MENU.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-    menu.extend(parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default()));
+    let lines = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let (vram_mb, ram_gb) = crate::launcher_ui::card_and_ram();
+    let mut menu = base_menu(&lines, vram_mb, ram_gb);
+    if let Some((_, level)) = menu.iter().find(|(k, _)| k == DETAIL_NOW) {
+        println!("Detail level: {level} (card {vram_mb} MB, PC {ram_gb} GB; {DETAIL}=performance|balanced|quality in justcity-settings.txt, or the launcher's row).");
+    }
+    menu.extend(lines);
     // Safe start: Shift held while starting leaves the saved picture choices out of this
     // start (the file is not changed), so a choice the PC cannot run (4K with hardware
     // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.

@@ -45,6 +45,25 @@ pub mod awake;
 pub mod modules;
 #[cfg(windows)]
 pub mod mousehook;
+pub mod texevents;
+#[cfg(windows)]
+pub mod title_pump;
+/// JustCity: the F1 menu's cheat page, made by the game's own functions (after ReVIctory).
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod title_cheats;
+/// JustCity: the cheat page's rows made by the game's script natives (after ViceMenu).
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod title_natives;
+
+/// What the title's task-queue function calls first (`darner_loader::queue_hook`): the cheat
+/// page's call-in on threads with the game's queues. Must not unwind.
+#[cfg(windows)]
+pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
+    #[cfg(target_arch = "x86_64")]
+    title_cheats::queue_point(phase, closure);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (phase, closure);
+}
 mod registry;
 pub mod runtime;
 

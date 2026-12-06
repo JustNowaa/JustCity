@@ -21,23 +21,26 @@ pub(super) const MONO: &str = "Consolas";
 pub(super) mod theme {
     use super::Rgb;
     /// The box's background, its border, and the line between its parts.
-    pub const BG: Rgb = (17, 13, 28);
-    pub const BORDER: Rgb = (58, 43, 82);
-    pub const DIVIDER: Rgb = (42, 32, 61);
+    /// (JustCity: the launcher's colours, `apps/darner/src/preload_ui.rs`.)
+    pub const BG: Rgb = (20, 10, 38);
+    pub const BORDER: Rgb = (110, 70, 130);
+    pub const DIVIDER: Rgb = (48, 28, 74);
     /// The bar behind the row picked, and behind a graph.
-    pub const ROW_HI: Rgb = (35, 26, 56);
-    pub const GRAPH_BG: Rgb = (24, 18, 40);
+    pub const ROW_HI: Rgb = (52, 24, 78);
+    pub const GRAPH_BG: Rgb = (32, 16, 54);
     /// The two accents: the bar on top runs from one to the other.
-    pub const PINK: Rgb = (255, 79, 163);
+    pub const PINK: Rgb = (255, 72, 160);
     pub const CYAN: Rgb = (92, 235, 255);
+    /// The launcher's second accent: the F1 menu's (the stats panel keeps the cyan).
+    pub const ORANGE: Rgb = (255, 150, 70);
     /// On and live; changed and notes; warnings.
-    pub const MINT: Rgb = (92, 255, 184);
-    pub const AMBER: Rgb = (255, 184, 92);
+    pub const MINT: Rgb = (96, 230, 170);
+    pub const AMBER: Rgb = (255, 196, 84);
     pub const CORAL: Rgb = (255, 110, 140);
     /// Text, a label beside a value, and what matters less (hints, off, the link).
-    pub const TEXT: Rgb = (232, 226, 244);
-    pub const LABEL: Rgb = (198, 190, 218);
-    pub const MUTED: Rgb = (146, 136, 172);
+    pub const TEXT: Rgb = (250, 244, 250);
+    pub const LABEL: Rgb = (200, 170, 205);
+    pub const MUTED: Rgb = (150, 125, 160);
     /// The shadow under every text.
     pub const SHADOW: Rgb = (5, 3, 10);
 }

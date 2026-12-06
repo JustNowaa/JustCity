@@ -17,6 +17,46 @@ use std::fmt;
 #[path = "bcpack_bc2_tables.rs"]
 mod bc2_tables;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "bcpack_avx2.rs"]
+mod avx2;
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests, on their own thread: 1 the scalar rounds only, 2 the vector rounds
+    /// where the processor has them, 0 as [`fast`] finds it.
+    static FAST_FORCED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// JustCity (`DARNER_BCPACK_FAST=0`: off): the lanes' payload rounds 16 lanes at a time
+/// (`bcpack_avx2.rs`, after ReVIctory's), where the processor has AVX2 and POPCNT. The
+/// scalar rounds decode about 17 ns a symbol, each lane's read, decode and delivery a
+/// branch on the data; texture reads spent most of their worker time there (RTX 4050
+/// laptop, i5-13500H, 2026-12-05).
+fn fast() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(test)]
+        match FAST_FORCED.get() {
+            1 => return false,
+            2 => return avx2::usable(),
+            _ => {}
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("DARNER_BCPACK_FAST").is_none_or(|v| v != "0") && avx2::usable())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Whether the lanes are stepped 16 at a time (`DARNER_BCPACK_FAST`, AVX2 and POPCNT), for
+/// a caller's log.
+pub fn vector_lanes() -> bool {
+    fast()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -758,6 +798,25 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
     let mut slots = 0u32;
     let mut idle = 0;
     loop {
+        // JustCity: while every lane is in a payload or draining one, the rounds 16 lanes
+        // at a time. The round a fragment ends in, headers, the input's last bytes and a
+        // stuck or invalid stream go on below as before.
+        #[cfg(target_arch = "x86_64")]
+        if pos < symbols && src.len() - *src_pos >= 16 && fast() {
+            // No lane may decode past its count.
+            let mut most = usize::MAX;
+            for lane in lanes.iter() {
+                most = most.min(if matches!(lane.phase, 3 | 4) { lane.remaining } else { 0 });
+            }
+            // SAFETY: `fast` is true only where `avx2::usable` said so.
+            if most > 0 && unsafe { avx2::rounds::<LANES, PER, STRIDE>(t, lanes, src, src_pos, records, &mut pos, &mut slots, most) } {
+                idle = 0;
+                if !final_strip && pos == symbols {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
         // Inside payloads, neither headers nor flush transitions can occur
         // for min(left, remaining) - 1 rounds. Fuse the two phases per lane
         // there, retaining the input grant and output-slot backpressure.
@@ -822,6 +881,8 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             }
             rounds -= 1;
         }
+        #[cfg(all(test, target_arch = "x86_64"))]
+        avx2::COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut taken = 0;
         let mut stalled = 0u32;
         let mut progress = false;
@@ -3760,6 +3821,204 @@ mod tests {
                 (blocks * block) as f64 / secs / 1e6,
                 secs * 1e9 / blocks as f64
             );
+        }
+    }
+
+    /// JustCity: the vector rANS step against the scalar one, every model, states over
+    /// the whole range and at the buckets' edges.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vector_rans_matches_the_scalar_step() {
+        if !avx2::usable() {
+            eprintln!("no AVX2 here: nothing compared");
+            return;
+        }
+        let t = Tables::builtin().unwrap();
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut compared = 0u64;
+        for model in 0..MODELS as u8 {
+            let m = &t.models[usize::from(model)];
+            let mut xs = Vec::new();
+            for hi in [0x100u32, 0x101, 0x7fff, 0xffff] {
+                for b in 0..9 {
+                    for d in [0u32, 1, 2] {
+                        for edge in [u32::from(m.buckets[b].eff_start), u32::from(m.buckets[b].last_slot)] {
+                            for slot in [edge.saturating_sub(d), (edge + d).min(65535)] {
+                                if slot != 0 {
+                                    xs.push(hi << 16 | slot);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for _ in 0..20_000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let x = (seed >> 16) as u32;
+                if x > LOW && x as u16 != 0 {
+                    xs.push(x);
+                }
+            }
+            xs.truncate(xs.len() / 16 * 16);
+            // SAFETY: AVX2 is there.
+            let got = unsafe { avx2::rans_all(&t, model, &xs) };
+            for (&x, (sym, next)) in xs.iter().zip(got) {
+                let (s, n) = Lane::decode_symbol(m, x);
+                assert_eq!((u32::from(s), n), (sym & 0xff, next), "model {model} state {x:#x}");
+                compared += 1;
+            }
+        }
+        println!("{compared} rANS steps compared");
+    }
+
+    /// JustCity: `decode` with the vector rounds against `decode` with the scalar rounds
+    /// only, byte for byte and error for error: every format, block counts around the
+    /// strip's edges, short and long fragments, truncated and damaged streams.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vector_rounds_match_the_scalar_rounds() {
+        if !avx2::usable() {
+            eprintln!("no AVX2 here: nothing compared");
+            return;
+        }
+        let t = Tables::builtin().unwrap();
+        let rt = ref_oracle::RefTables::builtin().unwrap();
+        let both = |bc: u8, src: &[u8], len: usize| {
+            let mut out = [vec![0x5au8; len], vec![0x5au8; len]];
+            let mut res = [Ok(()), Ok(())];
+            for (k, mode) in [1u8, 2].into_iter().enumerate() {
+                FAST_FORCED.set(mode);
+                res[k] = decode(bc, src, &mut out[k], &t);
+            }
+            FAST_FORCED.set(0);
+            assert_eq!(res[0], res[1], "BC{bc}, {len} bytes out");
+            if res[0].is_ok() {
+                assert!(out[0] == out[1], "BC{bc}, {len} bytes out: the outputs differ");
+            }
+            res[0].is_ok()
+        };
+        let cases: [(u8, &[u8], usize, usize); 6] = [
+            (1, &BC1_WIDTHS, 1, 8),
+            (3, &BC3_WIDTHS, 2, 16),
+            (4, &BC4_WIDTHS, 1, 8),
+            (5, &BC5_WIDTHS, 2, 16),
+            (6, &BC6_WIDTHS, 2, 16),
+            (7, &BC7_WIDTHS, 2, 16),
+        ];
+        let (mut blocks_done, mut streams, mut damaged, mut damaged_ok) = (0usize, 0usize, 0usize, 0usize);
+        let mut seed = 0x0dd0_5eed_cafe_f00du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (bc, widths, per, block) in cases {
+            for (n, blocks) in [1usize, 2, 17, 255, 256, 257, 511, 513, 1000, 4096, 9000, 16384].into_iter().enumerate() {
+                for chunk in [37usize, 300, 4096, 60000] {
+                    let records = valid_records_for(bc, &t, blocks, 0x9e37_79b9_7f4a_7c15 ^ (u64::from(bc) << 32) ^ (n * 131 + chunk) as u64);
+                    let src = stream_multi_fragment(&rt, widths, per, &records, chunk);
+                    assert!(both(bc, &src, blocks * block), "BC{bc}: {blocks} blocks, fragments of {chunk}");
+                    blocks_done += blocks;
+                    streams += 1;
+                    if blocks > 4096 && chunk != 300 {
+                        continue;
+                    }
+                    // The same stream cut short, and with a byte changed.
+                    for _ in 0..6 {
+                        let cut = rnd() as usize % src.len();
+                        damaged_ok += usize::from(both(bc, &src[..cut], blocks * block));
+                        let mut bad = src.clone();
+                        let at = rnd() as usize % bad.len();
+                        bad[at] ^= 1 << (rnd() % 8);
+                        damaged_ok += usize::from(both(bc, &bad, blocks * block));
+                        damaged += 2;
+                    }
+                }
+            }
+        }
+        // BC2 has its own layout: the goldens' streams.
+        use goldens::Case;
+        let bc2: &[Case] = include!("bcpack_goldens/bc2.rs");
+        for case in bc2 {
+            let packed = goldens::hex(case.packed);
+            assert!(both(2, &packed, case.size));
+            blocks_done += case.size / 16;
+            streams += 1;
+        }
+        println!(
+            "{streams} streams of {blocks_done} blocks the same both ways; {damaged} damaged streams the same both ways ({damaged_ok} of them still decode)"
+        );
+    }
+
+    /// JustCity: [`bcpack_throughput_builtin`] with the scalar rounds only and with the
+    /// vector rounds, and with fragments of the lengths a real stream may have:
+    /// `cargo test --release -p darner-formats bcpack_fast_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    #[cfg(target_arch = "x86_64")]
+    fn bcpack_fast_throughput() {
+        // `DARNER_BCPACK_BENCH_CORES` (a mask of logical processors, hex): the thread
+        // stays on those, to tell the fast cores' numbers from the slow ones'.
+        #[cfg(windows)]
+        if let Some(mask) = std::env::var("DARNER_BCPACK_BENCH_CORES").ok().and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+            unsafe extern "system" {
+                fn GetCurrentThread() -> isize;
+                fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
+            }
+            // SAFETY: the calling thread's own pseudo handle and a plain mask.
+            let before = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+            println!("on the logical processors {mask:#x} (was {before:#x})");
+        }
+        let t = Tables::builtin().unwrap();
+        let rt = ref_oracle::RefTables::builtin().unwrap();
+        let cases: [(u8, &[u8], usize, usize); 6] = [
+            (1, &BC1_WIDTHS, 1, 8),
+            (3, &BC3_WIDTHS, 2, 16),
+            (4, &BC4_WIDTHS, 1, 8),
+            (5, &BC5_WIDTHS, 2, 16),
+            (6, &BC6_WIDTHS, 2, 16),
+            (7, &BC7_WIDTHS, 2, 16),
+        ];
+        for chunk in [256usize, 60000] {
+            for (bc, widths, per, block) in cases {
+                let blocks = 1 << 14;
+                let records = valid_records_for(bc, &t, blocks, 0x9e37_79b9_7f4a_7c15 ^ u64::from(bc));
+                let src = stream_multi_fragment(&rt, widths, per, &records, chunk);
+                let mut dst = vec![0u8; blocks * block];
+                let mut rate = [0f64; 2];
+                let mut counts = [0u64; 3];
+                for (k, mode) in [1u8, 2].into_iter().enumerate() {
+                    FAST_FORCED.set(mode);
+                    for c in &avx2::COUNTS {
+                        c.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    decode(bc, &src, &mut dst, &t).unwrap();
+                    counts = [0, 1, 2].map(|c| avx2::COUNTS[c].load(std::sync::atomic::Ordering::Relaxed));
+                    // The best of 40 runs of 3 (the thread wanders between fast and slow cores).
+                    for _ in 0..40 {
+                        let started = std::time::Instant::now();
+                        for _ in 0..3 {
+                            decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
+                        }
+                        let secs = started.elapsed().as_secs_f64() / 3.0;
+                        rate[k] = rate[k].max((blocks * block) as f64 / secs / 1e6);
+                    }
+                }
+                FAST_FORCED.set(0);
+                println!(
+                    "fragments of {chunk} symbols, BC{bc}: {blocks} blocks, {:.1} MB in; MB out/s: scalar rounds {:.1}, vector rounds {:.1} (x{:.2}); {} vector rounds in {} calls, {} scalar rounds",
+                    src.len() as f64 / 1e6,
+                    rate[0],
+                    rate[1],
+                    rate[1] / rate[0],
+                    counts[1],
+                    counts[0],
+                    counts[2]
+                );
+            }
         }
     }
 

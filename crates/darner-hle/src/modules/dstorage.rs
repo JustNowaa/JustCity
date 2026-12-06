@@ -26,7 +26,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -833,6 +833,21 @@ fn wait_written(this: Array, index: u32, us: u64) -> bool {
 }
 
 /// Padded as `FILE_VTABLE`.
+/// Whether entry 0 of the status array at `at` is written; `None` if it is not a status
+/// array of ours. For the pump's counts (`crate::title_pump`), which must not count as
+/// the title's own look ([`is_complete`]). After ReVIctory's `status_state`.
+pub(crate) fn status_done(at: usize) -> Option<bool> {
+    // SAFETY: an object the title's batch names as its status array, which it holds; its
+    // first word is its method table, ours or another's.
+    unsafe {
+        if at < 0x1_0000 || (at as *const usize).read_unaligned() != std::ptr::from_ref(&STATUS_VTABLE) as usize {
+            return None;
+        }
+        let state = &(*(at as *const Instance<StatusArray>)).state;
+        Some(state.entries.first()?.load(Ordering::Acquire) != E_PENDING)
+    }
+}
+
 static STATUS_VTABLE: Methods<8> = Methods([
     query_instance::<StatusArray> as *const (),
     add_ref_instance::<StatusArray> as *const (),
@@ -982,6 +997,205 @@ struct Lanes {
     since: Option<std::time::Instant>,
     /// For [`stuck`]: when each running read started.
     running_since: HashMap<(u64, u64), stuck::Started>,
+    /// [`costliest_first`].
+    costliest: bool,
+}
+
+/// `DARNER_DSTORAGE_ORDER`: in which order the workers start the reads of
+/// queues of one priority. `oldest` (JustCity's default): the read submitted
+/// first, so the oldest submitted batch is finished first. `fair`: the queue
+/// that has started the fewest bytes first, as before.
+///
+/// After ReVIctory (GPL-3.0-or-later, `victory-hle/src/modules/dstorage.rs`,
+/// `VICTORY_DSTORAGE_ORDER`, its default with soft pages): the title's
+/// sixteen to thirty-two queues are the slots of one batch ring, and it
+/// retires the ring in order (+0x65c0: it asks the oldest batch whether it
+/// is done and stops at the first that is not), once or twice a frame. A
+/// batch done before an older one is not seen until that one is, and the
+/// next texture job list waits on the pages of a batch not seen done.
+/// Sharing the workers fairly between the batches in flight made every one
+/// of them finish late when the workers were all busy. Here, on an i5-13500H
+/// (8 workers, 2026-12-05, driving): reads took under 1 ms, and waited from
+/// their submit to their start 8 ms in the middle, 110 ms at the 90th
+/// percentile, 341 ms at the 99th, with up to 3,668 requests in flight.
+fn order_oldest() -> bool {
+    static OLDEST: OnceLock<bool> = OnceLock::new();
+    *OLDEST.get_or_init(|| {
+        let oldest = std::env::var("DARNER_DSTORAGE_ORDER").map_or(true, |v| v.trim() != "fair");
+        tracing::info!(oldest, "dstorage: the oldest submitted batch's reads start first (DARNER_DSTORAGE_ORDER=fair: the queue that started the fewest bytes, as before)");
+        oldest
+    })
+}
+
+/// `DARNER_DSTORAGE_COSTLIEST=0`: a batch's reads start in the order the title enqueued
+/// them, as before. Default (with [`order_oldest`]): in each batch (the reads up to a status
+/// entry, a fence or an event) the costliest reads start first.
+///
+/// After ReVIctory (GPL-3.0-or-later, commit a6b5a99, `victory-hle/src/modules/dstorage.rs`,
+/// `VICTORY_DSTORAGE_ORDER`: "the oldest batch first, and in each batch its costliest reads
+/// first"). A batch is done when its last read is; a large BCPack level started last ends the
+/// batch a whole unpacking after the workers had nothing else left of it. Here (i5-13500H,
+/// 2026-12-05, 125 s of driving): 9,110 BCPack reads took 7.3 ms each in the mean, 86,467
+/// zlib ones 0.7 ms.
+fn costliest_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| order_oldest() && std::env::var_os("DARNER_DSTORAGE_COSTLIEST").is_none_or(|v| v != "0"))
+}
+
+/// What a read costs a worker, in nanoseconds on ReVIctory's processor: only the order of
+/// the costs counts. ReVIctory's `cost` (GPL-3.0-or-later, commit a6b5a99), from its rates
+/// of one thread: zlib 860 MB/s out, BCPack BC1 244, BC5 224, BC7 141 MB/s.
+fn cost(request: &Request) -> u64 {
+    let options = request.options;
+    let read = if options & MEMORY_SOURCE != 0 { 0 } else { 2 * u64::from(request.source_size) + 50_000 };
+    // Picoseconds a byte out.
+    let per_byte = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
+        (0, true) => 1_200,
+        (0, false) => 0,
+        (bc, zlib) => {
+            let bc = match bc {
+                1 | 4 => 4_100,
+                3 | 5 => 4_500,
+                _ => 7_400,
+            };
+            bc + if zlib { 800 } else { 0 }
+        }
+    };
+    read + u64::from(request.destination_size) * per_byte / 1000
+}
+
+/// Workers waiting for a read to start (counted under the scheduler's lock).
+static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// `DARNER_DSTORAGE_WAKE=all`: every submit wakes every worker, as before. Default `one`: a
+/// worker for each read submitted, of those that wait.
+///
+/// After ReVIctory (GPL-3.0-or-later, commit a6b5a99, `VICTORY_DSTORAGE_WAKE`): woken
+/// together, all workers but those that find a read take the scheduler's lock for nothing,
+/// in front of the workers that have a finished read to report (its 32 workers spent 8.4 s
+/// of 44.7 s of processor time so).
+fn wake_one() -> bool {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    *ONE.get_or_init(|| std::env::var("DARNER_DSTORAGE_WAKE").map_or(true, |v| v.trim() != "all"))
+}
+
+/// Wakes workers for `reads` reads just submitted.
+fn wake(scheduler: &Scheduler, reads: usize) {
+    if !wake_one() {
+        scheduler.work.notify_all();
+        return;
+    }
+    for _ in 0..reads.min(IDLE_WORKERS.load(Ordering::Relaxed)) {
+        scheduler.work.notify_one();
+    }
+}
+
+/// `DARNER_DSTORAGE_CORES=slow`: the workers stay on the processors that are not the
+/// frame's (a hybrid processor's slow cores), as before. Default `all`: they run wherever
+/// the system has a processor free, still below the frame's threads in priority, and there
+/// is one for each logical processor (as ReVIctory's workers: one each, not placed, below
+/// normal).
+///
+/// Why (i5-13500H, 8 workers on the 8 slow cores, 2026-12-05, 125 s of driving, 190,000
+/// reads): 1.8 workers were busy in the mean and 4.4 to 6.1 in the busiest seconds, yet a
+/// read waited 32 to 74 ms from its submit to its start, and unpacked at a tenth of
+/// ReVIctory's rates (BCPack 10 MB/s a worker, zlib 62 to 108). The title streams in
+/// bursts of thousands of reads; eight slow cores, shared with the pipeline makers, the
+/// background compiles and the title's own threads that wander there, cannot end a burst
+/// within a frame, while fast cores stand idle between the frame's threads' turns.
+/// Not measured yet: what the frame pays for workers beside its threads on the fast cores.
+fn cores_all() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("DARNER_DSTORAGE_CORES").map_or(true, |v| v.trim() != "slow"))
+}
+
+/// JustCity: how long the batches take, a line every ten seconds while batches finish
+/// (starts with `dstorage batch times:`). A batch: the reads of one submit up to a status
+/// entry, a fence or an event, of any queue.
+mod batch_times {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// A batch whose mark is not reached yet.
+    pub(super) struct Open {
+        /// Sequence numbers: of its first read, and of its mark.
+        pub begin: u64,
+        pub end: u64,
+        pub submitted: Instant,
+        pub first: Option<Instant>,
+        pub reads: u32,
+        pub bytes: u64,
+    }
+
+    struct Sums {
+        since: Option<Instant>,
+        /// Microseconds from the submit: to the first read's start, to the mark.
+        first: Vec<u32>,
+        done: Vec<u32>,
+        reads: u64,
+        bytes: u64,
+    }
+
+    static SUMS: Mutex<Sums> = Mutex::new(Sums { since: None, first: Vec::new(), done: Vec::new(), reads: 0, bytes: 0 });
+    /// Nanoseconds the workers ran reads, and how many workers there are.
+    pub(super) static BUSY: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The value at `part` of a sorted list, in milliseconds.
+    fn at(sorted: &[u32], part: f64) -> f64 {
+        let i = ((sorted.len() as f64 * part) as usize).min(sorted.len().saturating_sub(1));
+        f64::from(sorted.get(i).copied().unwrap_or(0)) / 1000.0
+    }
+
+    /// A batch's mark was reached.
+    pub(super) fn done(open: Open) {
+        let now = Instant::now();
+        let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        let since = *sums.since.get_or_insert_with(|| {
+            BUSY.store(0, Relaxed);
+            now
+        });
+        let us = |from: Instant, to: Instant| to.saturating_duration_since(from).as_micros().min(u128::from(u32::MAX)) as u32;
+        if sums.done.len() < 65_536 {
+            sums.first.push(us(open.submitted, open.first.unwrap_or(now)));
+            sums.done.push(us(open.submitted, now));
+        }
+        sums.reads += u64::from(open.reads);
+        sums.bytes += open.bytes;
+        let seconds = now.saturating_duration_since(since).as_secs_f64();
+        if seconds < 10.0 {
+            return;
+        }
+        let Sums { first, done, reads, bytes, .. } = &mut *sums;
+        first.sort_unstable();
+        done.sort_unstable();
+        let batches = done.len().max(1) as f64;
+        let workers = WORKERS.load(Relaxed).max(1) as f64;
+        let busy = BUSY.swap(0, Relaxed) as f64 / 1e9 / seconds;
+        tracing::info!(
+            "dstorage batch times: {} batches finished in {:.1} s ({:.0} a second); from the submit to the first read's start {:.1} ms in the middle, {:.1} at the 90th percentile, {:.1} at most; to the last read's end {:.1} ms in the middle, {:.1} at the 90th percentile, {:.1} at most; {:.1} reads and {:.0} KiB a batch; {:.2} of {} workers busy in the mean ({:.0}% of their time idle)",
+            done.len(),
+            seconds,
+            done.len() as f64 / seconds,
+            at(first, 0.5),
+            at(first, 0.9),
+            at(first, 1.0),
+            at(done, 0.5),
+            at(done, 0.9),
+            at(done, 1.0),
+            *reads as f64 / batches,
+            *bytes as f64 / 1024.0 / batches,
+            busy,
+            workers,
+            (1.0 - busy / workers).max(0.0) * 100.0,
+        );
+        first.clear();
+        done.clear();
+        *reads = 0;
+        *bytes = 0;
+        sums.since = Some(now);
+    }
 }
 
 /// A queue's requests in the scheduler.
@@ -997,6 +1211,8 @@ struct Lane {
     /// failures not yet reported.
     reads: VecDeque<(u64, Read)>,
     statuses: VecDeque<(u64, Mark)>,
+    /// The batches whose marks are not reached, for [`batch_times`].
+    batches: VecDeque<batch_times::Open>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     /// The queue's error event, and the failures since the title last
@@ -1049,6 +1265,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             bcpack: Default::default(),
             since: None,
             running_since: HashMap::new(),
+            costliest: costliest_first(),
         }),
         work: Condvar::new(),
         finished: Condvar::new(),
@@ -1073,9 +1290,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         let all = std::thread::available_parallelism().map_or(4, |n| n.get());
         let free = darner_gpu::off_the_frames_cores();
         let shared = free >= all;
+        // JustCity ([`cores_all`]): not kept on the other half, and one for each processor.
+        let everywhere = !shared && cores_all();
         let workers = match number("DARNER_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
             _ if shared => shared_workers(all),
+            _ if everywhere => all,
             _ => free,
         };
         let priority = number("DARNER_DSTORAGE_PRIORITY").map_or(if shared { 0 } else { -1 }, |p| p.clamp(-2, 2));
@@ -1085,7 +1305,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         #[cfg(windows)]
-                        darner_gpu::keep_off_the_frames_cores("dstorage");
+                        if !everywhere {
+                            darner_gpu::keep_off_the_frames_cores("dstorage");
+                        }
                         #[cfg(windows)]
                         if priority != 0 {
                             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1101,7 +1323,15 @@ fn scheduler() -> Option<&'static Scheduler> {
             tracing::warn!("dstorage: no worker thread could start");
             return false;
         }
-        tracing::info!(workers = started, priority, "dstorage: workers (DARNER_DSTORAGE_WORKERS, DARNER_DSTORAGE_PRIORITY)");
+        batch_times::WORKERS.store(started, Ordering::Relaxed);
+        tracing::info!(
+            workers = started,
+            priority,
+            on_all_processors = everywhere || shared,
+            wake_one = wake_one(),
+            costliest_first = costliest_first(),
+            "dstorage: workers (DARNER_DSTORAGE_WORKERS, DARNER_DSTORAGE_PRIORITY, DARNER_DSTORAGE_CORES=slow: on the processors that are not the frame's, DARNER_DSTORAGE_WAKE=all, DARNER_DSTORAGE_COSTLIEST=0: as before)"
+        );
         stuck::watch(scheduler);
         true
     });
@@ -1455,7 +1685,9 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            IDLE_WORKERS.fetch_add(1, Ordering::Relaxed);
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            IDLE_WORKERS.fetch_sub(1, Ordering::Relaxed);
             continue;
         };
         drop(lanes);
@@ -1501,6 +1733,7 @@ impl Lanes {
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
         *busy += started.elapsed();
+        batch_times::BUSY.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
@@ -1552,14 +1785,16 @@ impl Lanes {
     }
 
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// its lane whose head was submitted first ([`order_oldest`]; or the lane
+    /// that has started the fewest bytes), if the staging buffer has room for
+    /// it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
+        let oldest = order_oldest();
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, mut id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter_map(|(&id, l)| Some((if oldest { 0 } else { l.clock }, l.reads.front()?.0, id)))
             .min()?;
         if self.next
             && !self.fits(id)
@@ -1580,6 +1815,12 @@ impl Lanes {
         }
         let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
+        if let Some(batch) = lane.batches.iter_mut().find(|b| b.end > seq)
+            && batch.first.is_none()
+            && batch.begin <= seq
+        {
+            batch.first = Some(std::time::Instant::now());
+        }
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
         }
@@ -1611,7 +1852,9 @@ impl Lanes {
     fn fitting(&self) -> Option<u64> {
         self.lanes
             .iter()
-            .filter_map(|(&id, l)| Some(((self.clock[l.class], l.class, l.clock, l.reads.front()?.0), id)))
+            .filter_map(|(&id, l)| {
+                Some(((self.clock[l.class], l.class, if order_oldest() { 0 } else { l.clock }, l.reads.front()?.0), id))
+            })
             .filter(|&(_, id)| self.fits(id))
             .min()
             .map(|(_, id)| id)
@@ -1646,9 +1889,11 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers; `early` when the
     /// title has not asked for it ([`queue`]).
-    fn submit(&mut self, id: u64, early: bool) {
+    ///
+    /// Returns the reads added, for [`wake`].
+    fn submit(&mut self, id: u64, early: bool) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -1660,26 +1905,58 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        // The costliest reads of a batch first ([`costliest_first`]; as ReVIctory's submit,
+        // GPL-3.0-or-later, commit a6b5a99). The reads of a batch stay before its mark and
+        // after the one before, which is all `flush` asks of their order.
+        let costliest = self.costliest;
+        let sort = |reads: &mut VecDeque<(u64, Read)>, from: usize| {
+            if costliest && reads.len() - from > 1 {
+                reads.make_contiguous();
+                reads.as_mut_slices().0[from..].sort_by_key(|(_, r)| std::cmp::Reverse(cost(&r.request)));
+            }
+        };
+        let now = std::time::Instant::now();
+        let before = lane.reads.len();
+        let (mut from, mut begin, mut bytes) = (before, self.next_seq, 0u64);
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
-            match command {
+            let mark = match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    bytes += u64::from(read.request.destination_size);
                     lane.reads.push_back((seq, read));
+                    continue;
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, Mark::Status(status))),
-                Command::Signal(signal) => lane.statuses.push_back((seq, Mark::Signal(signal))),
-                Command::Event(event) => lane.statuses.push_back((seq, Mark::Event(event))),
+                Command::Status(status) => Mark::Status(status),
+                Command::Signal(signal) => Mark::Signal(signal),
+                Command::Event(event) => Mark::Event(event),
+            };
+            sort(&mut lane.reads, from);
+            let reads = lane.reads.len() - from;
+            if reads > 0 {
+                lane.batches.push_back(batch_times::Open {
+                    begin,
+                    end: seq,
+                    submitted: now,
+                    first: None,
+                    reads: reads as u32,
+                    bytes,
+                });
             }
+            (from, begin, bytes) = (lane.reads.len(), seq + 1, 0);
+            lane.statuses.push_back((seq, mark));
         }
+        sort(&mut lane.reads, from);
+        let added = lane.reads.len() - before;
         lane.flush();
+        added
     }
 }
 
@@ -1692,6 +1969,7 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
+            batches: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             error_event: 0,
@@ -1733,6 +2011,11 @@ impl Lane {
             let Some((_, mark)) = self.statuses.pop_front() else {
                 return;
             };
+            while self.batches.front().is_some_and(|b| b.end <= seq) {
+                if let Some(batch) = self.batches.pop_front() {
+                    batch_times::done(batch);
+                }
+            }
             let status = match mark {
                 Mark::Status(status) => status,
                 Mark::Signal(signal) => {
@@ -2248,8 +2531,8 @@ fn queue(this: QueueRef, command: Command) {
                 commands = lane.unsubmitted.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
-            lanes.submit(id, true);
-            scheduler.work.notify_all();
+            let added = lanes.submit(id, true);
+            wake(scheduler, added);
             continue;
         }
         lanes = scheduler
@@ -2266,8 +2549,8 @@ fn queue(this: QueueRef, command: Command) {
     lane.unsubmitted.push(command);
     let auto = half_submits() || lane.auto_submit;
     if auto && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id, true);
-        scheduler.work.notify_all();
+        let added = lanes.submit(id, true);
+        wake(scheduler, added);
     }
 }
 
@@ -2284,8 +2567,8 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id, false);
-    scheduler.work.notify_all();
+    let added = lanes.submit(id, false);
+    wake(scheduler, added);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -2552,6 +2835,11 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 /// The tables Darner ships with.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
+    // JustCity: said once, with the first BCPack read.
+    tracing::info!(
+        "dstorage BCPack: the lanes are stepped {} (DARNER_BCPACK_FAST, default on; needs AVX2 and POPCNT)",
+        if bcpack::vector_lanes() { "16 at a time, after ReVIctory's AVX2 rounds" } else { "one at a time, as before" }
+    );
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
@@ -4052,6 +4340,7 @@ mod tests {
             bcpack: Default::default(),
             since: None,
             running_since: HashMap::new(),
+            costliest: false,
         }
     }
 
@@ -4163,7 +4452,9 @@ mod tests {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id, false));
+        (0..3).for_each(|id| {
+            l.submit(id, false);
+        });
         let mut started = [0u32; 3];
         for _ in 0..330 {
             let job = l.start().unwrap();

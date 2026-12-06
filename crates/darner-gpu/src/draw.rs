@@ -4414,6 +4414,15 @@ impl State {
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("DARNER_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
         let vram_budget = memory.map(|[budget, ..]| budget);
+        // JustCity (`DARNER_CATCHUP_PARKED=0`: as before): a backlog is caught up with on a
+        // full card too while the texture park takes what the card cannot. On a 6 GB card
+        // the queue said "no room" for the whole of a drive (hot pages come first there),
+        // so the three-fold budget never came on with 4,000 to 5,800 slots due, and
+        // textures stayed at their small levels (RTX 4050, 2026-12-05).
+        static PARKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let catch_room = room
+            || (crate::pool::park_on()
+                && *PARKED.get_or_init(|| std::env::var_os("DARNER_CATCHUP_PARKED").is_none_or(|v| v != "0")));
         // With `DARNER_DUE_INDEX=1` and `DARNER_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
         // already spent (even under catch-up scaling), while still flipping
@@ -4423,7 +4432,7 @@ impl State {
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            let max_cap = texspk_cap_ms(cap, vram_budget, catch_room, pressured, catchup && catch_room && !pressured);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -4470,6 +4479,10 @@ impl State {
                 host.texture_slots_bake_written(frame);
             }
             host.texture_slots_short(frame);
+            // JustCity: the slots waiting where the title swapped levels in.
+            if crate::texevents::larp_mips() {
+                host.texture_slots_arrived(frame);
+            }
         });
         before(1, || {
             // The slots of textures whose first level with memory (levels
@@ -4572,6 +4585,15 @@ impl State {
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
         let most = (4000 / took).clamp(16, 256);
+        // (JustCity, after VIctory `VICTORY_TEXTURE_LOOK_MS`: `took` is since the last pass of
+        // any heap and list, several a frame, so the count was often its most, 256 frames:
+        // 15 s at a drive's 17 fps, while a texture whose memory had come stayed as it was.
+        // The look at a slot whose memory is not there goes by the clock; slots held back
+        // for room keep `most`.)
+        let look = match texture_look_ms() {
+            Some(ms) => (ms / look_frame_ms(frame, now)).clamp(1, 256),
+            None => most,
+        };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -4594,7 +4616,7 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `DARNER_TEXTURE_CATCHUP=0` keeps the plain budget.
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        let catchup_active = catchup && on_time >= 1024 && catch_room && !pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -4627,7 +4649,7 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = texspk_cap_ms(cap, vram_budget, room || catchup_active, pressured, catchup_active);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -4827,7 +4849,7 @@ impl State {
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
                     rest(0, || host.texture_slot_gone(index));
-                    tells.tell(index, write, Told::Later(frame, most));
+                    tells.tell(index, write, Told::Later(frame, look));
                     continue;
                 }
                 rest(0, || host.texture_slot_here(index));
@@ -4836,7 +4858,7 @@ impl State {
                     if mapped <= rest(0, || host.texture_slot_mapped(index)) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::NO_MORE);
-                        tells.tell(index, write, Told::Later(frame, most));
+                        tells.tell(index, write, Told::Later(frame, look));
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {
@@ -5353,6 +5375,7 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            crate::texevents::uploaded(resource as usize, bytes);
             tells.tell(index, write, match staged_fingerprint {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len, print)) => {
@@ -8704,6 +8727,44 @@ static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 /// What changes for the picture: a texture picked by index may show a frame
 /// or more later in such a burst (its slot shows what it showed until then,
 /// `DARNER_SHOW_NEW_LATER`).
+/// The longest wait, in milliseconds, between two looks at a texture slot whose memory is not
+/// there yet (`DARNER_TEXTURE_LOOK_MS=<ms>`; 350 unless set; `0`: counted in passes as
+/// before, about four seconds' worth and often 256 frames). Ported from VIctory (Foxhound,
+/// GPL-3.0; `VICTORY_TEXTURE_LOOK_MS`, there after VIctory-Belobug-AMD, eikkapine), where it
+/// is off unless set. On here: on an RTX 4050 6 GB the pass served a texture 1 to 2 frames
+/// after it was due while slots were passed over 298,000 times in a three-minute drive for
+/// memory the title had not streamed in yet, and textures stayed at their small levels at
+/// speed (2026-12-05); the next look at such a slot was up to 256 frames away.
+fn texture_look_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = match std::env::var("DARNER_TEXTURE_LOOK_MS").ok().map(|v| v.trim().parse::<u64>()) {
+            Some(Ok(0)) => return None,
+            Some(Ok(ms)) => ms.min(4000),
+            _ => 350,
+        };
+        tracing::info!(ms, "texture slots waiting for their memory are looked at at least this often (DARNER_TEXTURE_LOOK_MS; 0: by passes, as before)");
+        Some(ms)
+    })
+}
+
+/// The milliseconds of a frame lately (a mean over the last frames), from the texture pass's
+/// frame number and clock ([`texture_look_ms`]; after VIctory).
+fn look_frame_ms(frame: u64, now: u64) -> u64 {
+    static LAST: std::sync::Mutex<(u64, u64, f64)> = std::sync::Mutex::new((0, 0, 50.0));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (was_frame, was_ms, mean) = *last;
+    if frame > was_frame {
+        if was_frame != 0 {
+            let each = now.saturating_sub(was_ms) as f64 / (frame - was_frame) as f64;
+            last.2 = mean * 0.9 + each.clamp(1.0, 2000.0) * 0.1;
+        }
+        last.0 = frame;
+        last.1 = now;
+    }
+    (last.2 as u64).max(1)
+}
+
 fn texspk_pass_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
