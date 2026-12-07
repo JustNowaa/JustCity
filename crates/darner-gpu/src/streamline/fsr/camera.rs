@@ -169,6 +169,14 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
     let Some(sample) = Sample::decode(&words, viewport) else {
         return;
     };
+    // `DARNER_JITTER_PROBE=1`: the projection's sub-pixel offset, with or
+    // without FSR 4 (`crate::pictureprobe`).
+    if crate::pictureprobe::projection_probe() {
+        crate::pictureprobe::note_projection(sample.viewport, sample.projection_offset);
+    }
+    if !super::ml_active() {
+        return;
+    }
     static FIRST_SAMPLE: std::sync::Once = std::sync::Once::new();
     FIRST_SAMPLE.call_once(|| tracing::info!(?viewport, "FSR 4: decoded first velocity-pass camera"));
     list.record_framegen_camera(|recording| add_sample(&mut recording.after, sample));

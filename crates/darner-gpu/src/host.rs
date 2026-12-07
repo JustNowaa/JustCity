@@ -2060,7 +2060,20 @@ fn create() -> anyhow::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
-            darner_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // JustCity (2026-12-07): `DARNER_HOST_WAVE=32` translates as for a card of 32-lane
+            // waves where the card runs both sizes (AMD RDNA: 32 and 64), to tell a fault of
+            // the driver's 64-lane code from one of ours (an RX 6700 XT lost its device in the
+            // third frame of the world, five runs of five; NVIDIA cards run the 32-lane code).
+            // The size is in the shader cache's key: every shader is translated again.
+            let asked = std::env::var("DARNER_HOST_WAVE").ok().and_then(|v| v.trim().parse::<u32>().ok());
+            let wave = match asked {
+                Some(32) if o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32 => 32,
+                _ => o1.WaveLaneCountMax,
+            };
+            if wave != o1.WaveLaneCountMax {
+                tracing::info!(wave, "shaders are translated for waves of 32 lanes on a card that also runs 64 (DARNER_HOST_WAVE=32)");
+            }
+            darner_shader::emit::set_host_max_wave(wave);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             // `DARNER_HOST_RDNA=1` takes any card for one, to time `DARNER_RDNA_FLOAT`'s
             // host-neutral bits (2, the legacy products) elsewhere.
@@ -10760,6 +10773,7 @@ impl Host {
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        let waiting = std::time::Instant::now();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
         } else if sizes {
@@ -10772,6 +10786,7 @@ impl Host {
         } else {
             LINE_MOVED.notify_one();
         }
+        AFTER_WAIT.fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
         drop(submitted);
         // Published or relay with `DARNER_ASYNC_LAND` (default on): the helper
         // thread resets landed lists and buries retired objects on every landing
@@ -15091,6 +15106,7 @@ fn submit_split_line(frames: f64) {
     crate::backing::line(frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    let after_wait = AFTER_WAIT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
         return;
@@ -15102,8 +15118,8 @@ fn submit_split_line(frames: f64) {
          before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (DARNER_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
-         swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
-         reset and given back)",
+         swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} ({after_wait:.1} of it waiting for \
+         flights: fewer lists in the air, or a settle; the rest: the flight noted, landed lists reset and given back)",
         ms[0],
         ms[8],
         ms[1],
@@ -15151,6 +15167,7 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    front_line(frames);
     scoped_line(frames);
     watch_pipe::log_line(frames);
 }
@@ -16062,6 +16079,7 @@ impl Batch {
         }
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        FRONT_PARTS[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if self.front_dirty.is_empty() && due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
@@ -16082,9 +16100,10 @@ impl Batch {
             }
         }
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        FRONT_PARTS[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
         if due.len() > 1 && !self.front_dirty.is_empty() && crate::asked_for!("DARNER_LARGE_TEXTURE_FIRST") {
-            largest_first(due, due_bytes);
+            largest_first(due, &due_bytes);
         }
         // Start the longest dirty buffer span first so a >= 1 MiB copy fans out
         // across helpers at once rather than trailing the batch.
@@ -16097,7 +16116,9 @@ impl Batch {
         let dirty = &self.front_dirty;
         let spans = &self.spans;
         let span_chunks = dirty.len().div_ceil(chunk);
-        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
+        let due: &[T] = due;
+        let jobs = due.len() + span_chunks;
+        let work = |lo: usize, hi: usize| {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
                 let Some(ci) = job.checked_sub(due.len()) else {
@@ -16110,8 +16131,24 @@ impl Batch {
                     Self::update(&spans[idx].0, from, to);
                 }
             }
-        });
+        };
+        // `DARNER_FLUSH_INLINE=1`: a small flush by this thread itself. (One
+        // job is done so as it is.)
+        let pieces = dirty.len() + due.len();
+        if jobs > 1
+            && inline_now(false, pieces, || {
+                dirty.iter().map(|&(_, from, to)| to - from).sum::<usize>() + due.iter().map(&due_bytes).sum::<usize>()
+            })
+        {
+            work(0, jobs);
+        } else {
+            crate::shadow::wide_each_scoped(jobs, 1, &work);
+        }
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        FRONT_PARTS[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        FRONT_PARTS[5].fetch_add(dirty.len() as u64, Ordering::Relaxed);
+        FRONT_PARTS[6].fetch_add(due.len() as u64, Ordering::Relaxed);
+        FRONT_PARTS[7].fetch_add(1, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -16121,6 +16158,8 @@ impl Batch {
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        FRONT_PARTS[3].fetch_add(summed[0], Ordering::Relaxed);
+        FRONT_PARTS[4].fetch_add(summed[1], Ordering::Relaxed);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -16440,9 +16479,10 @@ impl Batch {
                     largest_first(&mut self.refreshes, |&(_, from, to)| to - from);
                 }
                 let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
-                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
+                let refreshes = &self.refreshes;
+                let work = |lo: usize, hi: usize| {
                     let mut noops = 0u64;
-                    for (shadow, from, to) in &self.refreshes[lo..hi] {
+                    for (shadow, from, to) in &refreshes[lo..hi] {
                         if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
                             noops += 1;
                             continue;
@@ -16452,7 +16492,13 @@ impl Batch {
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
-                });
+                };
+                // `DARNER_FLUSH_INLINE=1`: a small flush by this thread itself.
+                if !check_noop && inline_now(true, refreshes.len(), || refreshes.iter().map(|&(_, from, to)| to - from).sum()) {
+                    work(0, refreshes.len());
+                } else {
+                    crate::shadow::wide_each_scoped(refreshes.len(), grain, &work);
+                }
                 self.refreshes.clear();
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -16550,6 +16596,147 @@ fn scoped_line(frames: f64) {
         n[5],
         n[6],
         n[7],
+    );
+}
+
+/// Whether a flush whose work is small is done by the submitting thread
+/// itself, the kept threads not woken for it (`DARNER_FLUSH_INLINE=1`, off by
+/// default; the most bytes of such a flush: `DARNER_FLUSH_INLINE_KB`, 256).
+/// `Some(most bytes)` when on.
+///
+/// What a flush does is the same either way: the same copies and textures
+/// are brought up to date over the same ranges, before the flush returns.
+/// On the threads each is done by whichever is free, this one among them
+/// ([`crate::shadow::wide_each_scoped`] runs pieces on its caller too); here
+/// all by this one, in the order they stand. A copy's refresh writes that
+/// copy and reads title memory, nothing of another's ([`wide_refresh`]), so
+/// the order among them is not seen by any step. Decided per flush
+/// ([`inline_fits`]): one with more than [`INLINE_MOST`] pieces, or more
+/// bytes in its ranges than the limit, goes to the threads as before. The
+/// bytes are those of the ranges, not of what changed in them (not known
+/// before the refresh): a flush is never taken for smaller than it is.
+///
+/// Not measured yet. The release run of 2026-12-07 (045853) has 26 flushes a
+/// frame for 13.9-15.1 ms; how many of them are small, and what the threads
+/// take against what this thread does, is what [`front_line`] says.
+fn flush_inline() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(asked) = INLINE_TEST.get() {
+        return asked;
+    }
+    static ON: OnceLock<Option<usize>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::asked_for!("DARNER_FLUSH_INLINE") {
+            return None;
+        }
+        let kb = std::env::var("DARNER_FLUSH_INLINE_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256).clamp(1, 65536);
+        tracing::info!(kb, most = INLINE_MOST, "small flushes of refreshes are done by the submitting thread itself (DARNER_FLUSH_INLINE=1)");
+        Some(kb * 1024)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's answer for [`flush_inline`] on its thread.
+    static INLINE_TEST: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most pieces (copies and textures) of a flush done by the submitting
+/// thread itself ([`flush_inline`]).
+const INLINE_MOST: usize = 16;
+
+/// Why a flush is not done by the submitting thread itself, if it is not.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum NotInline {
+    Pieces,
+    Bytes,
+}
+
+/// [`flush_inline`]'s rule for one flush of `pieces` copies and textures
+/// with `bytes` in their ranges, `limit` the most bytes.
+fn inline_fits(pieces: usize, bytes: usize, limit: usize) -> Result<(), NotInline> {
+    if pieces > INLINE_MOST {
+        Err(NotInline::Pieces)
+    } else if bytes > limit {
+        Err(NotInline::Bytes)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether this flush (in front of a submission, or `among` its steps) is
+/// done by the submitting thread itself, counted ([`INLINE`]). `bytes` is
+/// asked for only if the pieces are few.
+fn inline_now(among: bool, pieces: usize, bytes: impl FnOnce() -> usize) -> bool {
+    let Some(limit) = flush_inline() else {
+        return false;
+    };
+    let fits = inline_fits(pieces, if pieces > INLINE_MOST { 0 } else { bytes() }, limit);
+    match fits {
+        Ok(()) => {}
+        Err(NotInline::Pieces) => {
+            INLINE[4].fetch_add(1, Ordering::Relaxed);
+        }
+        Err(NotInline::Bytes) => {
+            INLINE[5].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    INLINE[usize::from(among) * 2 + usize::from(fits.is_err())].fetch_add(1, Ordering::Relaxed);
+    fits.is_ok()
+}
+
+/// Since the last frame-rate line, with [`flush_inline`], of the flushes
+/// with more than one piece: in front of submissions those done by the
+/// submitting thread itself and those that went to the threads; the same of
+/// the flushes among the steps; and of those that went to the threads, how
+/// many for their pieces and for their bytes.
+static INLINE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Since the last frame-rate line, in every build, of the refreshes in front
+/// of submissions ([`Batch::refresh_front_spans`]): nanoseconds sifting out
+/// those known to copy nothing, asking the write watch ahead, and doing the
+/// copies and textures (as long as it took); microseconds of the copies and
+/// of the textures summed over the threads; the copies and the textures
+/// done; the flushes that had any.
+static FRONT_PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Since the last frame-rate line: nanoseconds of [`AFTER_SEND`] that the
+/// submitting thread waited for flights (fewer lists in the air,
+/// [`late_most`], or a settle).
+static AFTER_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The parts of the refreshes in front of submissions, per frame, and what
+/// [`flush_inline`] did, for the frame-rate line, in every build.
+fn front_line(frames: f64) {
+    let p: [f64; 8] = std::array::from_fn(|i| FRONT_PARTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let n: [f64; 6] = std::array::from_fn(|i| INLINE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if p.iter().sum::<f64>() + n.iter().sum::<f64>() <= 0.0 {
+        return;
+    }
+    let inline = match flush_inline() {
+        Some(limit) => format!("on, up to {INLINE_MOST} pieces and {} KB", limit / 1024),
+        None => "off".to_string(),
+    };
+    tracing::info!(
+        "refreshes in front of submissions per frame, the submitting thread: {:.2} ms sifting out those known to copy nothing, {:.2} \
+         asking the write watch ahead, {:.2} ms doing {:.0} copies and {:.0} textures in {:.1} flushes ({:.2} ms of copies and {:.2} ms \
+         of textures summed over the threads); small flushes done by the submitting thread itself (DARNER_FLUSH_INLINE is {inline}): \
+         {:.1} in front and {:.1} among the steps, {:.1} and {:.1} went to the threads as before ({:.1} for their pieces, {:.1} for \
+         their bytes)",
+        p[0] / 1e6,
+        p[1] / 1e6,
+        p[2] / 1e6,
+        p[5],
+        p[6],
+        p[7],
+        p[3] / 1e3,
+        p[4] / 1e3,
+        n[0],
+        n[2],
+        n[1],
+        n[3],
+        n[4],
+        n[5],
     );
 }
 
@@ -18072,7 +18259,44 @@ impl Presenter {
         self.panel.frame(self.meter.line_due());
         self.advisor.frame();
         self.menu.frame();
+        if self.meter.line_due() {
+            shown_scale_line(self.hwnd, [self.width, self.height]);
+        }
         self.meter.frame(self.hwnd, code, retry, frame, call_us);
+    }
+}
+
+/// With the frame-rate line: says, each time the swap chain's size or the
+/// window's client area changes, whether the system stretches the one to the
+/// other (`crate::pictureprobe::shown_scale`). The swap chain is the size of
+/// what the title shows and is made with DXGI's default scaling (stretch):
+/// any other client size is a resampling by the system after everything of
+/// ours (DLSS, `DARNER_SHARPEN`, the interface), with a filter that is the
+/// system's to choose.
+fn shown_scale_line(hwnd: HWND, chain: [u32; 2]) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut area = RECT::default();
+    // SAFETY: a plain query on the window we present to.
+    if unsafe { GetClientRect(hwnd, &mut area) }.is_err() {
+        return;
+    }
+    let client = [(area.right - area.left).max(0) as u32, (area.bottom - area.top).max(0) as u32];
+    if client.contains(&0) {
+        return;
+    }
+    let key = [chain[0], chain[1], client[0], client[1]].iter().fold(0u64, |k, v| k << 16 | u64::from(*v & 0xffff));
+    if LAST.swap(key, Ordering::Relaxed) == key {
+        return;
+    }
+    match crate::pictureprobe::shown_scale(chain, client) {
+        Some(scale) => tracing::warn!(
+            swap_chain = ?chain,
+            client = ?client,
+            "shown size: the swap chain is stretched to the window's client area by the system, x{:.3} by x{:.3} (not pixel for pixel: soft, and what DARNER_SHARPEN sharpened is enlarged after it); a window whose client area is the swap chain's size, or a swap chain the size of the screen, shows it as rendered",
+            scale[0],
+            scale[1]
+        ),
+        None => tracing::info!(swap_chain = ?chain, client = ?client, "shown size: the swap chain is shown pixel for pixel"),
     }
 }
 
@@ -18447,6 +18671,7 @@ impl Meter {
         upq::line(frames);
         crate::shadow::exact_line(frames);
         crate::shadow::class_line(frames);
+        crate::shadow::take_once_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
@@ -22514,6 +22739,217 @@ mod refresh_tests {
         assert_eq!(unsafe { (copies[6].3.add(160) as *const u32).read() }, 0xEEFF_0011);
 
         crate::watch::ask_once_end();
+    }
+
+    /// [`super::flush_inline`] answered for this thread until dropped.
+    struct InlineAs;
+
+    impl InlineAs {
+        fn set(asked: Option<usize>) -> InlineAs {
+            super::INLINE_TEST.set(Some(asked));
+            InlineAs
+        }
+    }
+
+    impl Drop for InlineAs {
+        fn drop(&mut self) {
+            super::INLINE_TEST.set(None);
+        }
+    }
+
+    fn inline_counts() -> [u64; 6] {
+        std::array::from_fn(|i| super::INLINE[i].load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// `DARNER_FLUSH_INLINE`'s rule for one flush, and its fallback: more
+    /// pieces than the most, or more bytes than the limit, go to the threads.
+    #[test]
+    fn a_small_flush_stays_within_its_pieces_and_bytes() {
+        use super::{INLINE_MOST, NotInline, inline_fits};
+        assert_eq!(inline_fits(2, 4096, 4096), Ok(()));
+        assert_eq!(inline_fits(INLINE_MOST, 0, 0), Ok(()));
+        assert_eq!(inline_fits(INLINE_MOST + 1, 0, usize::MAX), Err(NotInline::Pieces));
+        assert_eq!(inline_fits(2, 4097, 4096), Err(NotInline::Bytes));
+        // Off: never, and nothing is counted or asked.
+        let _one = one_submission();
+        let _off = InlineAs::set(None);
+        let before = inline_counts();
+        assert!(!super::inline_now(true, 2, || panic!("the bytes are not asked for")));
+        assert_eq!(inline_counts(), before);
+        drop(_off);
+        // On: the bytes are asked for only if the pieces are few.
+        let _on = InlineAs::set(Some(4096));
+        assert!(super::inline_now(true, 2, || 4096));
+        assert!(!super::inline_now(true, 2, || 4097));
+        assert!(!super::inline_now(false, INLINE_MOST + 1, || panic!("too many pieces already")));
+        let after = inline_counts();
+        let grown: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(grown, [0, 1, 1, 1, 1, 1], "front inline, front threads, among inline, among threads, pieces, bytes");
+    }
+
+    /// Random steps of submissions (refreshes, title writes among them, as
+    /// [`scoped_title_writes_end_as_writes_that_flush_everything`]), each run
+    /// from the same title bytes on copies of their own: with every flush on
+    /// the threads as today, with every small flush done by the submitting
+    /// thread (`DARNER_FLUSH_INLINE=1`), and with the switch on and a limit
+    /// no flush fits (the fallback). All end with the same bytes in every
+    /// copy, and each copy written by a title write held the bytes of before
+    /// it when the write was made: no step sees older bytes than today.
+    #[test]
+    fn small_flushes_by_the_submitting_thread_end_as_those_on_the_threads() {
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        const LEN: usize = 16 * PAGE;
+        let region = title(LEN, false);
+        let spans = [
+            (0, 4 * PAGE),
+            (4 * PAGE, 3 * PAGE + 100),
+            (8 * PAGE + 50, 2 * PAGE),
+            (10 * PAGE, 6 * PAGE),
+            (2 * PAGE, 9 * PAGE),
+            (PAGE, PAGE),
+            (12 * PAGE + 7, 3 * PAGE),
+        ];
+        let mut random = Random(0x2545_F491_4F6C_DD1D);
+        // SAFETY (all blocks): the test's own title memory and copies.
+        let set = |at: usize, bytes: &[u8]| unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        let get = |at: usize, n: usize| unsafe { std::slice::from_raw_parts(at as *const u8, n).to_vec() };
+        let before = inline_counts();
+        for round in 0..16 {
+            enum S {
+                Refresh(usize, usize, usize),
+                Write(usize, Vec<u8>),
+            }
+            let start: Vec<u8> = (0..LEN).map(|_| random.below(256) as u8).collect();
+            let steps: Vec<S> = (0..32)
+                .map(|_| {
+                    if random.below(6) == 0 {
+                        let n = 1 + random.below(3000);
+                        let at = random.below(LEN - n);
+                        S::Write(at, (0..n).map(|_| random.below(256) as u8).collect())
+                    } else {
+                        let c = random.below(spans.len());
+                        let from = random.below(spans[c].1);
+                        S::Refresh(c, from, 1 + random.below(spans[c].1 - from))
+                    }
+                })
+                .collect();
+            let mut ends = Vec::new();
+            for asked in [None, Some(usize::MAX), Some(1)] {
+                let _inline = InlineAs::set(asked);
+                set(region, &start);
+                let copies: Vec<(Arc<Shadow>, *mut u8)> = spans
+                    .iter()
+                    .map(|&(at, n)| {
+                        let data = memory(n);
+                        let shadow = Shadow::unbacked((region + at) as u64, data, n as u64, false);
+                        shadow.update(region + at, n);
+                        (shadow, data)
+                    })
+                    .collect();
+                // What the title wrote before it submitted.
+                for k in 0..6 {
+                    let at = region + random_at(round * 8 + k, LEN - 64);
+                    set(at, &[round as u8 ^ 0xa5; 64]);
+                }
+                crate::watch::ask_once(&[(region, region + LEN)]);
+                let mut batch = Batch::default();
+                // What each copy held at each title write (the order rule).
+                let mut seen = Vec::new();
+                for step in &steps {
+                    match step {
+                        S::Refresh(c, from, n) => batch.add(&copies[*c].0, region + spans[*c].0 + from, *n),
+                        S::Write(at, bytes) => {
+                            batch.title_wrote(region + at, bytes.len());
+                            seen.push(copies.iter().zip(spans).map(|((_, data), (_, n))| get(*data as usize, n)).collect::<Vec<_>>());
+                            set(region + at, bytes);
+                            crate::watch::wrote(region + at, bytes.len());
+                        }
+                    }
+                }
+                batch.flush();
+                crate::watch::ask_once_end();
+                assert!(batch.refreshes.is_empty() && batch.index.is_empty());
+                ends.push((seen, copies.iter().zip(spans).map(|((_, data), (_, n))| get(*data as usize, n)).collect::<Vec<_>>()));
+            }
+            assert!(ends[0] == ends[1], "round {round}: inline flushes differ from today's");
+            assert!(ends[0] == ends[2], "round {round}: the fallback differs from today's");
+        }
+        // (Flushes of four or more go to the threads where there are any.)
+        if super::wide_refresh() && crate::watch::light() {
+            let after = inline_counts();
+            assert!(after[2] > before[2], "no flush among the steps was done inline");
+            assert!(after[3] > before[3] && after[5] > before[5], "no flush fell back for its bytes");
+        }
+    }
+
+    /// A flush in front of a submission ([`Batch::refresh_front_spans`]) with
+    /// `DARNER_FLUSH_INLINE=1`: small, it is done by the submitting thread and
+    /// refreshes the same copies and textures, each once; with more bytes
+    /// than the limit, or more pieces than the most, it goes to the threads
+    /// as today and does the same.
+    #[test]
+    fn a_small_flush_in_front_is_done_inline_and_a_big_one_on_the_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        const STRIDE: usize = 2 * PAGE;
+        const COPIES: usize = 6;
+        let region = title(COPIES * STRIDE, false);
+        // SAFETY (all blocks): the test's own title memory and copies.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 0x11, COPIES * STRIDE) };
+        let copies: Vec<(Arc<Shadow>, usize, *mut u8)> = (0..COPIES)
+            .map(|slot| {
+                let start = region + slot * STRIDE;
+                let data = memory(STRIDE);
+                let s = Shadow::unbacked(start as u64, data, STRIDE as u64, false);
+                s.update(start, STRIDE);
+                (s, start, data)
+            })
+            .collect();
+        let mut batch = Batch::default();
+        for (i, (s, start, _)) in copies.iter().enumerate() {
+            batch.spans_at.insert(Arc::as_ptr(s) as usize, i);
+            batch.spans.push((s.clone(), *start, *start + STRIDE));
+        }
+        let ranges: Vec<(usize, usize)> = copies.iter().map(|&(_, start, _)| (start, start + STRIDE)).collect();
+        // (What is asked, how many textures are due, which count grows.)
+        for (pass, (asked, textures, grows)) in
+            [(Some(usize::MAX), 3, 0), (Some(4096), 3, 1), (Some(usize::MAX), super::INLINE_MOST, 1), (None, 3, usize::MAX)].into_iter().enumerate()
+        {
+            let _inline = InlineAs::set(asked);
+            let byte = 0x20 + pass as u8;
+            // The title writes three of the copies' memory.
+            for &(_, start, _) in copies.iter().step_by(2) {
+                unsafe { std::ptr::write_bytes((start + 100) as *mut u8, byte, 3000) };
+            }
+            crate::watch::ask_once(&ranges);
+            batch.ahead.clear();
+            for (s, start, _) in &copies {
+                batch.front_spans.push((Arc::as_ptr(s) as usize, *start, *start + STRIDE));
+            }
+            let mut due: Vec<(usize, AtomicUsize)> = (0..textures).map(|_| (4096, AtomicUsize::new(0))).collect();
+            let before = inline_counts();
+            batch.refresh_front_spans(&mut due, |d| d.0, &|d| {
+                d.1.fetch_add(1, Ordering::Relaxed);
+            });
+            crate::watch::ask_once_end();
+            let after = inline_counts();
+            let grown: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+            match grows {
+                0 => assert_eq!(grown, [1, 0, 0, 0, 0, 0], "pass {pass}: done inline"),
+                1 if textures == 3 => assert_eq!(grown, [0, 1, 0, 0, 0, 1], "pass {pass}: to the threads for its bytes"),
+                1 => assert_eq!(grown, [0, 1, 0, 0, 1, 0], "pass {pass}: to the threads for its pieces"),
+                _ => assert_eq!(grown, [0; 6], "pass {pass}: the switch is off"),
+            }
+            // (More if a test of another module ended the asking meanwhile.)
+            assert!(batch.front_dirty.len() >= 3, "pass {pass}: the three written copies are refreshed");
+            assert!(due.iter().all(|d| d.1.load(Ordering::Relaxed) == 1), "pass {pass}: each texture once");
+            for &(_, start, data) in &copies {
+                let (title, held) = unsafe { (std::slice::from_raw_parts(start as *const u8, STRIDE), std::slice::from_raw_parts(data, STRIDE)) };
+                assert!(title == held, "pass {pass}: a copy does not hold the title's bytes");
+            }
+        }
     }
 
     /// Synthetic `Batch::refresh_front_spans` microbenchmark: 30 submissions

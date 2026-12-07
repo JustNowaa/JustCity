@@ -171,12 +171,23 @@ const SETTINGS: &[(&str, &str)] = &[
     // flight for the console's 16, and four times its caps on a frame's texture job list.
     ("DARNER_TITLE_STREAM_RING", "32"),
     ("DARNER_TITLE_TEX_JOB_CAPS", "4"),
+    // JustCity (2026-12-07): stage 2 of larp's mip streaming (`darner_gpu::larpmips`): the levels
+    // the title gives back are kept (1 GB) and shown again without an upload. The user, RTX 4050
+    // 6 GB, driving into the city: late textures "very much fewer". `--set DARNER_LARP_MIPS=0`
+    // (F1 and the launcher: off) for the title's own.
+    ("DARNER_LARP_MIPS", "2"),
     ("DARNER_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
     // Shader writes into big write-combined copies stay on the card
     ("DARNER_WC_NO_BACK", "1"),
     ("DARNER_WC_NO_BACK_MIN_KB", "1024"),
+    // JustCity (2026-12-07): the same rule with hardware ray tracing on (`darner-gpu`
+    // `shadow.rs` `wc_no_back`). RTX 4050 Laptop, open world, DLSS quality, some 6,500 draws:
+    // median 7.8 -> 10.8 fps, the write-back 41 ms and 23 MB -> 14 ms and 2.9 MB a frame; the
+    // user saw no blinking light in three runs (DLSS on and off). `--set
+    // DARNER_HWRT_WC_NO_BACK=0` if ray traced light blinks on another card.
+    ("DARNER_HWRT_WC_NO_BACK", "1"),
     // The title's page-mapping copies kept without Windows views
     ("DARNER_SOFT_VIEWS", "copies"),
     // Textures
@@ -1283,9 +1294,9 @@ pub(crate) fn base_menu(file: &[(String, String)], vram_mb: u64, ram_gb: u64) ->
         .rev()
         .find(|(k, _)| k == DETAIL)
         .map(|(_, v)| v.as_str())
-        .filter(|v| ["performance", "balanced", "quality", "highest"].contains(v));
+        .filter(|v| ["potato", "performance", "balanced", "quality", "highest"].contains(v));
     let level = asked.unwrap_or_else(|| detail_auto(vram_mb));
-    if level != "performance" {
+    if level != "performance" && level != "potato" {
         menu.push(("DARNER_TEXTURE_QUALITY".to_owned(), "full".to_owned()));
     }
     // `highest`: the Series X picture whatever the PC (the launcher writes its other rows,
@@ -1300,6 +1311,27 @@ pub(crate) fn base_menu(file: &[(String, String)], vram_mb: u64, ram_gb: u64) ->
 /// The detail level's part of the play settings (`s`), before the file's own lines.
 fn apply_detail(s: &mut BTreeMap<String, String>, level: Option<&str>) {
     match level {
+        Some("potato") => {
+            // JustCity (2026-12-07): below `performance`, for the frame rate alone; never by
+            // the card ([`detail_auto`]), only when asked for. The frame goes by the draws
+            // (some 4 to 5 ms a thousand on an RTX 4050), so what is cut is what makes draws:
+            // detailed models to 240 m (0.2; `performance` 382 m), small objects culled
+            // sooner, the lowest vehicle models (ToLIManl/VIctory-Hydra's strongest preset is
+            // 0.25 / 3.5 / 1.5), one shadow cascade of 512 with the shortest shadow distance,
+            // and the title's own lowest local shadow tiles and raymarch (`title_quality`).
+            // Not measured yet when written: the user's test decides the values.
+            for (k, v) in [
+                ("DARNER_LOD_SCALE", "0.2"),
+                ("DARNER_SMALL_CULL", "3.5"),
+                ("DARNER_VEHICLE_LOD_BIAS", "1.5"),
+                ("DARNER_SHADOW_CASCADES", "1"),
+                ("DARNER_LOW_SHADOWS", "512"),
+                ("DARNER_SHADOW_DIST", "min"),
+                ("DARNER_TITLE_QUALITY", "localShadowQuality=0,volumetricsRaymarchQuality=0"),
+            ] {
+                s.insert(k.to_owned(), v.to_owned());
+            }
+        }
         Some("balanced") => {
             // ReVIctory's PC preset (`launcher/choices.rs` `PC_QUALITY`, GPL-3.0-or-later).
             s.insert("DARNER_LOD_SCALE".to_owned(), "0.85".to_owned());
@@ -1511,6 +1543,19 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
         if !off.is_empty() {
             set(NO_DLSS_NOTE, &off.join("\n"));
+        }
+    }
+    // JustCity (2026-12-07), after larp (GPL-3.0-or-later, `crates/larp-hle/src/settings.rs`
+    // `effective_block_value`): with DLSS or FSR upscaling the title's own TAA is off, as the
+    // upscaler is the temporal pass; both at once blur the picture twice (the user, RTX 4050:
+    // "kesinlikle daha güzel görünüyor" with `DARNER_TITLE_QUALITY=taa=0`). A `taa=` the
+    // player's line names stays theirs; `DARNER_KEEP_GAME_TAA=1` keeps the title's.
+    if (dlss_on || pc_fsr) && !s.get("DARNER_KEEP_GAME_TAA").is_some_and(|v| v == "1") {
+        let asked = s.get("DARNER_TITLE_QUALITY").cloned().unwrap_or_default();
+        let names_taa = asked.split([',', ';']).any(|i| i.split('=').next().is_some_and(|n| n.trim().eq_ignore_ascii_case("taa")));
+        if !names_taa {
+            let joined = if asked.trim().is_empty() { "taa=0".to_owned() } else { format!("{asked},taa=0") };
+            s.insert("DARNER_TITLE_QUALITY".to_owned(), joined);
         }
     }
     (s, series_s)
@@ -2300,7 +2345,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let (vram_mb, ram_gb) = crate::launcher_ui::card_and_ram();
     let mut menu = base_menu(&lines, vram_mb, ram_gb);
     if let Some((_, level)) = menu.iter().find(|(k, _)| k == DETAIL_NOW) {
-        println!("Detail level: {level} (card {vram_mb} MB, PC {ram_gb} GB; {DETAIL}=performance|balanced|quality in justcity-settings.txt, or the launcher's row).");
+        println!("Detail level: {level} (card {vram_mb} MB, PC {ram_gb} GB; {DETAIL}=potato|performance|balanced|quality in justcity-settings.txt, or the launcher's row).");
     }
     menu.extend(lines);
     // Safe start: Shift held while starting leaves the saved picture choices out of this
@@ -3366,5 +3411,26 @@ DARNER_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    /// With an upscaler the title's own TAA is off unless the player says otherwise.
+    #[test]
+    fn an_upscaler_turns_the_titles_taa_off() {
+        let run = |text: &str, sdk: Option<&Path>| settings(&options(), &parse_menu(text), sdk).0;
+        let q = |s: &BTreeMap<String, String>| s.get("DARNER_TITLE_QUALITY").cloned();
+        let sdk = Some(Path::new("sdk"));
+        assert_eq!(q(&run("DARNER_MENU_DLSS=quality
+", sdk)).as_deref(), Some("taa=0"));
+        assert_eq!(q(&run("DARNER_MENU_DLSS=off
+", sdk)), None);
+        assert_eq!(q(&run("DARNER_MENU_DLSS=quality
+DARNER_TITLE_QUALITY=waterQuality=1
+", sdk)).as_deref(), Some("waterQuality=1,taa=0"));
+        assert_eq!(q(&run("DARNER_MENU_DLSS=quality
+DARNER_TITLE_QUALITY=TAA=2
+", sdk)).as_deref(), Some("TAA=2"));
+        assert_eq!(q(&run("DARNER_MENU_DLSS=quality
+DARNER_KEEP_GAME_TAA=1
+", sdk)), None);
     }
 }

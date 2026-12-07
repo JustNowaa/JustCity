@@ -160,6 +160,25 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// JustCity (2026-12-07, `DARNER_SAMPLER_SECOND_BIAS=1`; off unless asked for, a trial): the
+/// description's secondary bias (word 12) added to the level bias the host sampler gets.
+/// Why: with DLSS quality in place of the title's upscaler (render 1267x712 shown 1920x1080)
+/// the title's global bias was -1.600, and of 86 sampler descriptions it made in ten log
+/// lines every level bias was 0.000 while 32 held -1.600 as their secondary bias, which the
+/// host never got: textures sampled at the render size's levels under an upscaler. What the
+/// console does with that word is not known here (larp ignores it too); so a switch.
+fn second_bias(second: f32) -> f32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_SAMPLER_SECOND_BIAS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("samplers: the title's secondary level bias is added to the host sampler's (DARNER_SAMPLER_SECOND_BIAS=1)");
+        }
+        on
+    });
+    if on && second.is_finite() { second } else { 0.0 }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -167,6 +186,9 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
 /// `aniso_point_mip`: as [`aniso_point_mip`] says.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    // The level bias the title asks for, which the host sampler gets as it is
+    // (`crate::pictureprobe`'s line).
+    crate::pictureprobe::note_sampler(f(11), f(12));
     Fields {
         mag: words[1],
         min: words[2],
@@ -175,7 +197,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: f(11) + second_bias(f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],

@@ -46,6 +46,9 @@ pub mod modules;
 #[cfg(windows)]
 pub mod mousehook;
 pub mod texevents;
+// JustCity (`DARNER_LARP_MIPS=2`): the title's mip functions that name memory, replaced whole.
+#[cfg(windows)]
+mod larpmips;
 #[cfg(windows)]
 pub mod title_pump;
 /// JustCity: the F1 menu's cheat page, made by the game's own functions (after ReVIctory).

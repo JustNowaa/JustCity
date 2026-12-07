@@ -11,13 +11,27 @@ use super::abi;
 /// scene of any size its mode holds (`pick_mode`). No larger than the title's own 2/3: its
 /// memory has no room for a larger scene ([`Mode::for_scene`]). Not set, or not a number in
 /// that range: the mode's own.
+///
+/// The row's top value, 66, is the title's own 2/3 and not 0.66 (2026-12-07,
+/// `DARNER_DLSS_SCALE_SNAP=0`: 0.66 as before). At 0.66 the title made a 1267x712 scene for
+/// a 1920x1080 picture, where its own is 1280x720: an odd width, and neither side on the
+/// 16-pixel lines of its tiles and of its half, quarter and sixteenth size targets (633 wide
+/// for 1267). larp (GPL-3.0-or-later, `crates/larp-gpu/src/dlss.rs`, `GRID` and
+/// `render_size`) puts every scene size it asks for on those lines, for that reason; the one
+/// size the title itself is made for is the nearest thing to it this patch of one number has.
 pub fn custom_scale() -> Option<f32> {
     static SCALE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| custom_scale_of(std::env::var("DARNER_DLSS_SCALE").ok().as_deref()))
+    *SCALE.get_or_init(|| {
+        let snap = std::env::var_os("DARNER_DLSS_SCALE_SNAP").is_none_or(|v| v != "0");
+        custom_scale_of(std::env::var("DARNER_DLSS_SCALE").ok().as_deref(), snap)
+    })
 }
 
-fn custom_scale_of(text: Option<&str>) -> Option<f32> {
+fn custom_scale_of(text: Option<&str>, snap: bool) -> Option<f32> {
     let percent: f32 = text?.trim().parse().ok()?;
+    if snap && percent == 66.0 {
+        return Some(2.0 / 3.0);
+    }
     (33.0..=66.0).contains(&percent).then_some(percent / 100.0)
 }
 
@@ -689,6 +703,23 @@ mod tests {
         assert_eq!(endless.planes_in_order(), endless);
         (endless.near, endless.far) = (0.15, 0.0);
         assert_eq!(endless.planes_in_order(), endless);
+    }
+
+    /// The scene size row: its top value is the title's own 2/3 (a 1280x720 scene for
+    /// 1920x1080, not 1267x712); the others are the share asked.
+    #[test]
+    fn the_scene_size_rows_top_value_is_the_titles_own() {
+        assert_eq!(custom_scale_of(Some("66"), true), Some(2.0 / 3.0));
+        assert_eq!(custom_scale_of(Some(" 66.0 "), true), Some(2.0 / 3.0));
+        assert_eq!(custom_scale_of(Some("66"), false), Some(0.66));
+        assert_eq!(custom_scale_of(Some("58"), true), Some(0.58));
+        assert_eq!(custom_scale_of(Some("67"), true), None);
+        assert_eq!(custom_scale_of(Some("32"), true), None);
+        assert_eq!(custom_scale_of(Some("x"), true), None);
+        assert_eq!(custom_scale_of(None, true), None);
+        let scene = |scale: f32| [1920u32, 1080].map(|v| (v as f32 * scale) as u32);
+        assert_eq!(scene(custom_scale_of(Some("66"), true).unwrap()), [1280, 720]);
+        assert_eq!(scene(custom_scale_of(Some("66"), false).unwrap()), [1267, 712]);
     }
 
     #[test]

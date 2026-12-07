@@ -136,27 +136,33 @@ pub(crate) fn uploaded(resource: usize, bytes: u64) {
 /// slots waiting at the address the levels arrived at are looked at by the next texture
 /// pass rather than when their wait is over ([`swapped_in`]).
 pub fn larp_mips() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let asked = std::env::var("DARNER_LARP_MIPS").ok().map(|v| v.trim().to_owned());
-        // `2` is kept for larp's whole replacement of the title's mip functions (its levels
-        // under handles on the card). That is not here: of the 111 names larp's four mip
-        // modules use of its GPU crate, 85 have no counterpart in this one (its card memory
-        // layer `cardmem`/`hostmem`/`texheap`, `texlevels`, `streamed`, `slotfree`, and the
-        // placed-texture and view-making functions of its `resource` and `descriptor`); it
-        // stands on another resource model. Asked for, it runs as stage 1 and says so.
-        if asked.as_deref() == Some("2") {
-            tracing::warn!(
-                "larp mips (DARNER_LARP_MIPS=2): the whole replacement of the title's mip functions is not in this build; running as stage 1 (the same as DARNER_LARP_MIPS=1)"
-            );
-        }
-        let on = matches!(asked.as_deref(), Some("1" | "2"));
-        if on {
+    larp_mips_stage() != 0
+}
+
+/// The stage of larp's mip streaming asked for (`DARNER_LARP_MIPS`): 0 none, 1 the title's
+/// swap-in heard ([`larp_mips`]), 2 that and the title's mip functions that name memory
+/// replaced whole (`darner_hle::larpmips`), their ranges the layer's and those given back
+/// kept (`crate::larpmips`). Of the 111 names larp's four mip modules use of its GPU crate,
+/// 85 have no counterpart in this one (its card memory layer `cardmem`/`hostmem`/`texheap`,
+/// `texlevels`, `streamed`, `slotfree`, and the placed-texture and view-making functions of
+/// its `resource` and `descriptor`); it stands on another resource model. So stage 2 here is
+/// larp's replacement of the functions with this crate's placed textures under it, not
+/// larp's handles on the card (`crate::larpmips` says what differs). An image whose
+/// functions are not the ones named runs as stage 1 and says so (`darner_hle::texevents`).
+pub fn larp_mips_stage() -> u8 {
+    static STAGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *STAGE.get_or_init(|| {
+        let stage = match std::env::var("DARNER_LARP_MIPS").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        };
+        if stage != 0 {
             tracing::info!(
-                "larp mips, stage 1 (DARNER_LARP_MIPS=1): the title's swap-in of levels names the texture; slots waiting there are looked at at once, and a moved texture's old copy stands in"
+                "larp mips, stage 1 (DARNER_LARP_MIPS=1; of stage 2 too): the title's swap-in of levels names the texture; slots waiting there are looked at at once, and a moved texture's old copy stands in"
             );
         }
-        on
+        stage
     })
 }
 
@@ -171,6 +177,71 @@ pub fn swapped_in(at: usize) {
     if at >= 0x1_0000 {
         crate::descriptor::host::arrived(at as u64);
     }
+}
+
+/// JustCity (2026-12-07, `DARNER_TEX_TIMES=1`; off unless asked for): the layer's half of
+/// the time a streamed texture's new levels take. `darner_hle::texevents` clocks the title's
+/// half (from its asking for more levels to its swap-in of them); here the swap-in is noted
+/// by the address the levels arrived at ([`swap_noted`]) and the first upload after it that
+/// read all of that texture's memory ends the wait ([`filled`]). A measure only.
+static TIMES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Swap-ins waiting for their upload: the address, the clock and the frame then.
+static SWAPS: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, u64)>>> = std::sync::Mutex::new(None);
+/// Waits ended since the last [`layer_times_take`]: milliseconds and frames each.
+static WAITS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The layer's clock and frame count, for the title's half of the measure.
+pub fn clock() -> (u64, u64) {
+    (crate::host::now_ms(), crate::frame::current())
+}
+
+/// Turns the measure on (before any title thread runs).
+pub fn times_on() {
+    TIMES_ON.store(true, Relaxed);
+}
+
+/// The title swapped levels in for the texture whose memory starts at `at`. One short lock,
+/// nothing of the title's called: any thread, the title's locks held.
+pub fn swap_noted(at: usize) {
+    if !TIMES_ON.load(Relaxed) || at < 0x1_0000 {
+        return;
+    }
+    let mut swaps = SWAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let swaps = swaps.get_or_insert_with(Default::default);
+    if swaps.len() < 200_000 {
+        swaps.insert(at as u64, clock());
+    }
+}
+
+/// An upload read all of the placed texture's memory at `start`.
+pub(crate) fn filled(start: u64) {
+    if !TIMES_ON.load(Relaxed) {
+        return;
+    }
+    let noted = SWAPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.remove(&start));
+    if let Some((ms, frame)) = noted {
+        let (now, at) = clock();
+        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        if waits.len() < 400_000 {
+            waits.push((now.saturating_sub(ms) as u32, at.saturating_sub(frame) as u32));
+        }
+    }
+}
+
+/// The waits ended since the last call (milliseconds, frames), and the swap-ins older than
+/// `stale_ms` no upload has answered, which are forgotten here.
+pub fn layer_times_take(stale_ms: u64) -> (Vec<(u32, u32)>, usize) {
+    let waits = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let now = crate::host::now_ms();
+    let mut stale = 0;
+    if let Some(swaps) = SWAPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        swaps.retain(|_, (ms, _)| {
+            let keep = now.saturating_sub(*ms) < stale_ms;
+            stale += usize::from(!keep);
+            keep
+        });
+    }
+    (waits, stale)
 }
 
 /// Events told since the start: how many, their MB, and the other views

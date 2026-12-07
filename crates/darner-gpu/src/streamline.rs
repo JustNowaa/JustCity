@@ -394,6 +394,63 @@ static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// Upscale dispatches the title made so far, taken or not ([`History`]).
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static HISTORY: History = History::new();
+
+/// Whether DLSS's history follows the dispatch at hand: only the dispatch
+/// after an evaluation that was recorded can be reprojected from it, as the
+/// title's motion vectors span one frame. A dispatch DLSS never got (no host
+/// list, a texture without a host copy, a refused evaluation) leaves a
+/// history two or more frames old, which the next evaluation would drag
+/// along every moving edge: that one is told to start over, as the title's
+/// own reset tells it at a cut.
+///
+/// After larp (GPL-3.0-or-later, `crates/larp-gpu/src/dlss.rs`, `History`);
+/// the limit on resets in a row is ours.
+/// `DARNER_DLSS_RESET_AFTER_MISS=0`: the title's reset alone, as before
+/// 2026-12-07.
+struct History {
+    /// The dispatch that follows the last recorded evaluation; 0: no history.
+    next: AtomicU64,
+    /// Resets of ours in a row.
+    in_a_row: AtomicU32,
+}
+
+impl History {
+    const fn new() -> Self {
+        Self { next: AtomicU64::new(0), in_a_row: AtomicU32::new(0) }
+    }
+
+    /// Whether the evaluation of `dispatch` must start over for a dispatch
+    /// missed before it. Never more than [`History::MOST`] times in a row:
+    /// dispatches that reach here out of their order (two a frame, recorded
+    /// by lists translated side by side) would otherwise reset every frame,
+    /// which is no temporal upscaling at all.
+    fn missed(&self, dispatch: u64) -> bool {
+        let next = self.next.load(Relaxed);
+        if next == dispatch {
+            self.in_a_row.store(0, Relaxed);
+            return false;
+        }
+        let row = self.in_a_row.fetch_add(1, Relaxed);
+        if row == Self::MOST {
+            tracing::warn!(
+                dispatch,
+                expected = next,
+                "DLSS: its history was restarted {} evaluations in a row for dispatches it never got; no more restarts of ours until one follows the last (DARNER_DLSS_RESET_AFTER_MISS=0: never)",
+                Self::MOST
+            );
+        }
+        row < Self::MOST
+    }
+
+    const MOST: u32 = 4;
+
+    fn evaluated(&self, dispatch: u64, recorded: bool) {
+        self.next.store(if recorded { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+    }
+}
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
 /// MFG Unlocker is in this process: [`load_mod`] loaded it. Its wrapping of NVIDIA's frame
@@ -1523,6 +1580,11 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    // The jitter the title passes, whoever upscales (`crate::pictureprobe`'s line).
+    crate::pictureprobe::note_jitter(up.camera.jitter, up.camera.render, up.camera.output);
+    // Every dispatch has its number, taken or not: the evaluation that follows one DLSS
+    // never got starts its history over ([`History`]).
+    let dispatch = DISPATCHES.fetch_add(1, Relaxed) + 1;
     // DLSS given up: the title's own upscaling alone, as in a start without NVIDIA's files.
     // Nothing is noted for frame generation (turned off with it, `ngx_evaluate_failed`): the
     // title's FidelityFX beside our frame generation stops the title on a check (+0x2219650).
@@ -1564,7 +1626,7 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen && !snapshot {
                 note(host, &up, id, false);
             }
-            let evaluated = dlss && evaluate(host, &up, id);
+            let evaluated = dlss && evaluate(host, &up, id, dispatch);
             if snapshot && (evaluated || !dlss) {
                 note(host, &up, id, true);
             }
@@ -2147,10 +2209,23 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Whether it recorded anything.
-fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
+fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, dispatch: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera;
+    let mut camera = up.camera;
+    // A dispatch DLSS never got before this one: its history is older than the motion
+    // vectors span ([`History`]).
+    let title_reset = camera.reset;
+    let missed = HISTORY.missed(dispatch);
+    let our_reset = missed && !title_reset && crate::toggled!("DARNER_DLSS_RESET_AFTER_MISS");
+    if our_reset {
+        camera.reset = true;
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if dispatch > 1 && SAID.fetch_add(1, Relaxed) < 3 {
+            tracing::info!(dispatch, id, "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most; DARNER_DLSS_RESET_AFTER_MISS=0: not restarted)");
+        }
+    }
     let fail = |why: &str| {
+        HISTORY.evaluated(dispatch, false);
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
         false
@@ -2203,6 +2278,13 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         crate::sharpen::after_dlss(host, output, *state, camera.output);
     }
     crate::external::output_written(up.resources[OUTPUT].0);
+    HISTORY.evaluated(dispatch, true);
+    // `crate::mvprobe` (`DARNER_MV_PROBE`, on unless 0): what DLSS was given, counted, and
+    // once a line a copy of the motion vectors it just read, for the log.
+    crate::mvprobe::note_inputs([COLOUR, DEPTH, MOTION, OUTPUT].map(|i| up.resources[i].0 as usize), title_reset, our_reset, up.pre_exposure);
+    if let Some((_, state)) = textures[MOTION].as_ref() {
+        crate::mvprobe::after_evaluate(host, up.resources[MOTION].0, *state, camera.motion_size(), camera.motion_scale, id);
+    }
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if recorded.over_budget {
@@ -2227,6 +2309,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             auto_exposure = textures[EXPOSURE].is_none(),
             reactive = textures[REACTIVE].is_some(),
             display_motion_vectors = camera.display_motion_vectors(),
+            motion_vectors_jittered = camera.flags & plan::FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0,
+            reset = camera.reset,
+            planes = ?recorded.planes,
             jitter = ?recorded.jitter,
             mvec_scale = ?recorded.mvec_scale,
             near = camera.near,
@@ -2263,6 +2348,8 @@ struct Recorded {
     changed: bool,
     jitter: [f32; 2],
     mvec_scale: [f32; 2],
+    /// The near and far planes the constants named.
+    planes: [f32; 2],
     /// Recorded with the card's memory past its budget ([`evaluated`]).
     over_budget: bool,
 }
@@ -2415,7 +2502,13 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // The planes in their order, as frame generation's constants have them ([`present_begins`]):
+    // the title names the far plane first (near 10000, far 0.15 with its inverted depth), and
+    // as named the projection was an endless range from 10000 on and `camera_near` the far
+    // plane (`plan::Camera::planes_in_order`; every upscaling until 2026-12-07 was told so).
+    // The sizes and the flags are read from `camera` as before. `DARNER_DLSS_PLANES=0`: as named.
+    let ordered = if crate::toggled!("DARNER_DLSS_PLANES") { camera.planes_in_order() } else { *camera };
+    let constants = ordered.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -2455,6 +2548,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         changed,
         jitter: constants.jitter_offset,
         mvec_scale: constants.mvec_scale,
+        planes: [constants.camera_near, constants.camera_far],
         over_budget,
     })
 }
@@ -3667,6 +3761,8 @@ fn past_budget(count: u64, frames: f64) -> String {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    crate::pictureprobe::line();
+    crate::mvprobe::line();
     let [notes, bink, takes, misses] = [
         &MOVIE_PLANE_NOTES,
         &MOVIE_BINK_NOTES,
@@ -3816,6 +3912,36 @@ mod tests {
         let different = fg_snapshot(&device, [&larger_depth, &motion]).unwrap();
         assert_ne!(different.textures[0].as_raw(), original_copy);
         assert!(earlier.upgrade().is_some());
+    }
+
+    /// The evaluation after a dispatch DLSS never got starts its history over,
+    /// once; dispatches that keep arriving out of order stop being restarted.
+    #[test]
+    fn a_missed_dispatch_restarts_the_history_once() {
+        let history = History::new();
+        // The first evaluation has no history to follow.
+        assert!(history.missed(1));
+        history.evaluated(1, true);
+        assert!(!history.missed(2));
+        history.evaluated(2, true);
+        // Dispatch 3 never reached DLSS.
+        assert!(history.missed(4));
+        history.evaluated(4, true);
+        assert!(!history.missed(5));
+        // A refused evaluation leaves no history: the next starts over.
+        history.evaluated(5, false);
+        assert!(history.missed(6));
+        history.evaluated(6, true);
+        assert!(!history.missed(7));
+        history.evaluated(7, true);
+        // Out of order every time: restarted `MOST` times in a row, no more.
+        let restarted = (0..10).filter(|i| history.missed(100 + i * 2)).count();
+        assert_eq!(restarted, History::MOST as usize);
+        // In order again, then a miss: restarted again.
+        history.evaluated(200, true);
+        assert!(!history.missed(201));
+        history.evaluated(201, true);
+        assert!(history.missed(203));
     }
 
     fn reset_gate() {

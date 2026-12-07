@@ -67,14 +67,15 @@ const GENERAL: &[Own] = &[
         label: "Ayrıntı düzeyi",
         values: &[
             ("", "Otomatik (karta göre)"),
-            ("performance", "Performans (en çok FPS)"),
+            ("potato", "Patates (en çok FPS, çirkin)"),
+            ("performance", "Performans"),
             ("balanced", "Dengeli"),
             ("quality", "Kalite (tam ayrıntı)"),
             ("highest", "En yüksek görüntü (8 GB+ kart)"),
         ],
         about: (
-            "Uzak ayrıntı, gölgeler, bitki örtüsü ve doku kalitesi. Performans: hepsi en düşükte (6 GB kartlar için). Dengeli: uzak ayrıntı ve gölgeler açılır, dokular tam. Kalite: oyunun kendi ayrıntısı, 32 GB bellekte Series X görüntüsü. En yüksek görüntü: hız için kısılan her şey açılır (Series X görüntüsü, tam dokular, donanım ışın izleme, oyunun kendi ışığı ve su ışığı); çok ekran kartı belleği ister, FPS düşer. Otomatik: 7 GB altı kart Performans, 11 GB altı Dengeli, üstü Kalite. Bir düzey seçince ilgili satırlar ona göre yazılır; sonra elle değiştirdiğin satır geçerli olur.",
-            "Distant detail, shadows, foliage and texture quality. Performance: all at their lowest (for 6 GB cards). Balanced: distant detail and shadows up, whole textures. Quality: the game's own detail, the Series X picture with 32 GB of memory. Highest picture: everything held back for speed comes on (the Series X picture, whole textures, hardware ray tracing, the game's own light and water light); it takes much video memory and frame rate. Automatic: Performance under 7 GB, Balanced under 11 GB, Quality above. Choosing a level writes the rows it is about; a row you change by hand afterwards holds.",
+            "Uzak ayrıntı, gölgeler, bitki örtüsü ve doku kalitesi. Patates: yalnız FPS için, Performans'ın altı (kaba modeller, tek kısa gölge, düşük doku, yarı trafik, 960x540); kendiliğinden seçilmez. Performans: hepsi en düşükte (6 GB kartlar için). Dengeli: uzak ayrıntı ve gölgeler açılır, dokular tam. Kalite: oyunun kendi ayrıntısı, 32 GB bellekte Series X görüntüsü. En yüksek görüntü: hız için kısılan her şey açılır (Series X görüntüsü, tam dokular, donanım ışın izleme, oyunun kendi ışığı ve su ışığı); çok ekran kartı belleği ister, FPS düşer. Otomatik: 7 GB altı kart Performans, 11 GB altı Dengeli, üstü Kalite. Bir düzey seçince ilgili satırlar ona göre yazılır; sonra elle değiştirdiğin satır geçerli olur.",
+            "Distant detail, shadows, foliage and texture quality. Potato: for FPS alone, below Performance (coarse models, one short shadow, low textures, half the traffic, 960x540); never chosen by itself. Performance: all at their lowest (for 6 GB cards). Balanced: distant detail and shadows up, whole textures. Quality: the game's own detail, the Series X picture with 32 GB of memory. Highest picture: everything held back for speed comes on (the Series X picture, whole textures, hardware ray tracing, the game's own light and water light); it takes much video memory and frame rate. Automatic: Performance under 7 GB, Balanced under 11 GB, Quality above. Choosing a level writes the rows it is about; a row you change by hand afterwards holds.",
         ),
     },
     Own {
@@ -256,10 +257,10 @@ const TEXTURES: &[Own] = &[
     Own {
         var: "DARNER_LARP_MIPS",
         label: "larp doku akışı (deneysel)",
-        values: &[("", "Kapalı"), ("1", "Açık (deneysel)")],
+        values: &[("", "Kademe 2 (önerilen)"), ("1", "Kademe 1"), ("0", "Kapalı")],
         about: (
-            "larp'ın doku akışının ilk kademesi: oyun bir dokunun seviyelerini getirdiği anda bekleyen doku hemen yüklenir, taşınan dokunun eski kopyası yerinde kalır. Deneysel: sorun olursa kapatın.",
-            "Stage 1 of larp's texture streaming: the moment the game brings a texture's levels, the waiting texture is uploaded, and a moved texture's old copy stays. Experimental: turn it off on trouble.",
+            "larp'ın doku akışı. Kademe 1: oyun bir dokunun seviyelerini getirdiği anda bekleyen doku hemen yüklenir, taşınan dokunun eski kopyası yerinde kalır. Kademe 2: ayrıca oyunun geri verdiği doku seviyeleri bellekte saklanır (1 GB'a kadar RAM), tekrar istenince yüklenmeden gösterilir; şehirde geç gelen dokuları azaltır. Deneysel: sorun olursa kapatın.",
+            "larp's texture streaming. Stage 1: the moment the game brings a texture's levels, the waiting texture is uploaded, and a moved texture's old copy stays. Stage 2: also, the texture levels the game gives back are kept in memory (up to 1 GB of RAM) and shown without an upload when asked again; fewer late textures in the city. Experimental: turn it off on trouble.",
         ),
     },
     // The rows below: the title's own streaming, patched at load
@@ -944,6 +945,17 @@ fn changes(menu: &[(String, String)], var: &str, value: &str) -> Vec<(String, St
         // would win over the level otherwise, as a `DARNER_TEXTURE_QUALITY=medium` left in a
         // file kept textures a level down at "balanced" (2026-12-05).
         let rows: &[(&str, &str)] = match value {
+            // Below `performance` (`play::apply_detail`): the rows a potato start also has.
+            "potato" => &[
+                ("DARNER_TEXTURE_QUALITY", "low"),
+                ("DARNER_TRAFFIC_DENSITY", "50"),
+                ("DARNER_PED_DENSITY", "50"),
+                (CONSOLE, "series-s"),
+                (S_RES, "540"),
+                (DLSS, "performance"),
+                ("DARNER_MENU_RT", "off"),
+                (PRESET, "custom"),
+            ],
             "performance" => &[("DARNER_TEXTURE_QUALITY", "medium")],
             "balanced" | "quality" => &[("DARNER_TEXTURE_QUALITY", "")],
             // What another layer on the same game shows by default and this one held back

@@ -183,6 +183,7 @@ pub fn take_settings_menu_wheel_notches() -> i32 {
 /// title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module).
 #[cfg(windows)]
 pub mod hwrt;
+mod hwrt_placed;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -284,9 +285,15 @@ mod safecopy;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
+mod pictureprobe;
+#[cfg(windows)]
+mod mvprobe;
+#[cfg(windows)]
 mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(windows)]
+mod shader_replace;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -345,6 +352,9 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 pub mod texevents;
+// JustCity (`DARNER_LARP_MIPS=2`): the ranges mip levels live in, and the kept ones.
+#[cfg(windows)]
+pub mod larpmips;
 mod askcost;
 #[cfg(windows)]
 mod askfast;

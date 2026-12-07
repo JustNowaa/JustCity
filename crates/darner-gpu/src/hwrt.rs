@@ -2047,6 +2047,11 @@ pub(crate) fn report_line(frames: f64) {
         b(4),
         b(5),
     );
+    let [s, u] = crate::hwrt_placed::counts();
+    tracing::info!(
+        "hardware RT placed buffers (DARNER_HWRT_PLACED): structures placed {} in {} heaps of 32 MB ({} made, {} buffers          held, {} sweeps freed {}); decoded index buffers placed {} in {} heaps ({} made, {} held, {} sweeps freed {})",
+        s[0], s[2], s[1], s[3], s[4], s[5], u[0], u[2], u[1], u[3], u[4], u[5],
+    );
     // The BLAS budget (#3706): live in the lookup table (each structure
     // once), pinned (out of it, still held by a TLAS or a list in flight),
     // freed only past the last fence that could see them.
@@ -2633,14 +2638,34 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = create_default_buffer(
-            &self.device,
-            alloc_size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )
-        .ok()?;
-        crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+        // JustCity: a bottom structure's buffer is placed in a heap of ours (`crate::hwrt_placed`:
+        // making a committed one each was 29% of the BLAS preparation's samples); a TLAS, few and
+        // large, stays committed.
+        let placed = (kind == AsKind::Blas)
+            .then(|| {
+                crate::hwrt_placed::buffer(
+                    &self.device,
+                    crate::hwrt_placed::Of::Structures,
+                    alloc_size,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+            })
+            .flatten();
+        let buffer = match placed {
+            Some(buffer) => buffer,
+            None => {
+                let buffer = create_default_buffer(
+                    &self.device,
+                    alloc_size,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+                .ok()?;
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+                buffer
+            }
+        };
         name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2813,8 +2838,21 @@ impl HwRtManager {
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let width = (bytes.len() as u64).max(256).next_multiple_of(256);
         let mut res: Option<ID3D12Resource> = None;
+        // JustCity: placed in an upload heap of ours where it can be (`crate::hwrt_placed`: making
+        // a committed one each was 26% of the BLAS preparation's samples).
+        let placed = crate::hwrt_placed::buffer(
+            &self.device,
+            crate::hwrt_placed::Of::Uploads,
+            width,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let was_placed = placed.is_some();
         // SAFETY: plain committed UPLOAD buffer creation + one-shot fill + Unmap.
         let entry = unsafe {
+            if let Some(buffer) = placed {
+                res = Some(buffer);
+            } else {
             self.device
                 .CreateCommittedResource(
                     &D3D12_HEAP_PROPERTIES {
@@ -2837,8 +2875,11 @@ impl HwRtManager {
                     &mut res,
                 )
                 .ok()?;
+            }
             let buffer = res?;
-            crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::Shared);
+            if !was_placed {
+                crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::Shared);
+            }
             let mut ptr = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut ptr)).ok()?;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());

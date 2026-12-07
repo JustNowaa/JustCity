@@ -853,6 +853,31 @@ pub(crate) fn prior_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option
         let from = crate::texevents::moved_from(address)?;
         crate::resource::prior_copy(from, resource, true, &usable).map(|c| (c, 2))
     });
+    // JustCity (`DARNER_LARP_MIPS=2`): the texture's own copy where its range's bytes are
+    // known to be the ones it holds (a kept range the title has again: the right picture
+    // whole, shown until the pass has looked); else the copy of the range last given back
+    // that holds the same content at other levels (`crate::larpmips::Model::siblings`: each
+    // level set has a range of its own there, so no copy is at this address).
+    let found = found.or_else(|| {
+        if !crate::larpmips::on() {
+            return None;
+        }
+        let own = crate::resource::texture_at_made(address, resource)
+            .filter(|&this| crate::texture::larp_copy_same(this))
+            .and_then(crate::resource::made_copy)
+            .filter(|copy| copy.tiled.is_none() && usable(&copy.texture))
+            .map(|copy| (copy.texture.clone(), 1));
+        let found = own.or_else(|| {
+            crate::larpmips::siblings(address as usize)
+                .into_iter()
+                .find_map(|from| crate::resource::prior_copy(from as u64, resource, true, &usable))
+                .map(|c| (c, 2))
+        });
+        if found.is_some() {
+            crate::larpmips::LOOKS[5].fetch_add(1, Relaxed);
+        }
+        found
+    });
     let shown = found.and_then(|(copy, which)| {
         // SAFETY: a plain query.
         let d = unsafe { copy.GetDesc() };
@@ -867,6 +892,27 @@ pub(crate) fn prior_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option
     });
     if shown.is_none() {
         PRIOR[why.get()].fetch_add(1, Relaxed);
+        // JustCity (`DARNER_LARP_MIPS=2`): why not, by what the layer knows of the range
+        // (`crate::larpmips::CLASSES`).
+        if crate::larpmips::on() {
+            use crate::larpmips::Origin;
+            let own_filled = || {
+                crate::resource::texture_at_made(address, resource)
+                    .and_then(crate::resource::made_copy)
+                    .is_some_and(|copy| copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            };
+            let class = match crate::larpmips::origin(address as usize) {
+                None if crate::larpmips::is_range(address as usize) => 7,
+                None => 0,
+                Some(_) if own_filled() => 1,
+                Some((_, true)) if why.get() == 3 => 2,
+                Some((_, true)) => 3,
+                Some((Origin::New, false)) => 4,
+                Some((Origin::Dropped, false)) => 5,
+                Some((Origin::Other, false)) => 6,
+            };
+            crate::larpmips::CLASSES[class].fetch_add(1, Relaxed);
+        }
     }
     if asked >= 1024 && asked.is_power_of_two() || asked.is_multiple_of(50_000) {
         let n = |i: usize| PRIOR[i].load(Relaxed);

@@ -1710,6 +1710,13 @@ fn work(scheduler: &'static Scheduler) {
         if released {
             job.staging = 0;
         }
+        // JustCity (`DARNER_LARP_MIPS=2`; nothing without it): a request into a range of the
+        // layer's that mip levels live in says its bytes have landed, before its status is
+        // written (`darner_gpu::larpmips`; after larp's `larp_gpu::mips::landed`).
+        if darner_gpu::larpmips::on() && job.request.options & PAGE_DESTINATION == 0 && !job.request.destination.is_null() {
+            let size = if job.request.options & (ZLIB | BCPACK) == 0 { job.request.source_size } else { job.request.destination_size };
+            darner_gpu::larpmips::landed(job.request.destination as usize, size as usize, result.is_ok());
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);

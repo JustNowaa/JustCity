@@ -4564,6 +4564,40 @@ impl State {
                 }
             }
         }
+        // JustCity (`DARNER_LARP_MIPS=2`): the slots written with a texture whose host
+        // copy is known to hold its range's bytes go before every other
+        // (`crate::descriptor::host::larp_first_take`): each is made with no read and
+        // no upload. Those not found due (the queue hands out so many at a time) are
+        // due now. Not `urgent`: they stand under the pass's time as the rest do.
+        if crate::larpmips::on() && sync.is_none() && !baking {
+            let wanted = crate::descriptor::host::larp_first_take(host.id());
+            if !wanted.is_empty() {
+                let wanted_set: std::collections::HashSet<u32> = wanted.iter().copied().collect();
+                let mut found = std::collections::HashSet::new();
+                let (mut first, mut first_known) = (Vec::new(), Vec::new());
+                let (mut rest, mut rest_known) = (Vec::with_capacity(due.len()), Vec::with_capacity(due.len()));
+                for (slot, knew) in due.drain(..).zip(known.drain(..)) {
+                    if wanted_set.contains(&slot.0) && found.insert(slot.0) {
+                        first.push(slot);
+                        first_known.push(knew);
+                    } else {
+                        rest.push(slot);
+                        rest_known.push(knew);
+                    }
+                }
+                let mut missed: Vec<u32> = wanted.into_iter().filter(|index| !found.contains(index)).collect();
+                missed.sort_unstable();
+                missed.dedup();
+                for slot in host.texture_slots_due_now(&missed, frame) {
+                    first.push(slot);
+                    first_known.push(None);
+                }
+                crate::larpmips::LOOKS[7].fetch_add(first.len() as u64, Ordering::Relaxed);
+                first.extend(rest);
+                first_known.extend(rest_known);
+                (due, known) = (first, first_known);
+            }
+        }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -6901,7 +6935,7 @@ impl State {
     }
 
     fn record_framegen_camera(&self, list: &HostList) {
-        if !crate::streamline::fsr::ml_active() {
+        if !crate::streamline::fsr::ml_active() && !crate::pictureprobe::projection_probe() {
             return;
         }
         let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };

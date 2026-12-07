@@ -173,7 +173,15 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
-                let done = translate(&self.container, self.masked);
+                // A compute program that does not translate takes its interface from the console
+                // layout when the replacements' folder has an `.interface` file for it
+                // (`crate::shader_replace::without_translation`, after larp's); its code is then
+                // the replacement's alone, put in below.
+                let done = translate(&self.container, self.masked, |programs| {
+                    (!self.masked)
+                        .then(|| crate::shader_replace::without_translation(&self.hash, self.stage, programs))
+                        .flatten()
+                });
                 let ms = began.elapsed().as_millis() as u64;
                 // `DARNER_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -185,6 +193,21 @@ impl Shader {
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
+                }
+                // Our own compiled shader in place of the translation's code, when the
+                // replacements' folder has one for this program (`crate::shader_replace`).
+                // After the cache and the save above, so both keep the translator's output.
+                // The masked twin of a pixel shader is another translation: not replaced.
+                let mut done = done;
+                if !self.masked
+                    && let Ok(t) = &mut done
+                {
+                    crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                }
+                // (An interface made without a translation whose replacement was then refused
+                // has no code: the program does not translate, as before.)
+                if done.as_ref().is_ok_and(|t| t.host.dxil.is_empty()) {
+                    done = Err("no translation, and its replacement was refused".to_owned());
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -253,7 +276,11 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
+fn translate(
+    container: &[u8],
+    masked: bool,
+    without: impl FnOnce(&[darner_shader::NativeProgram]) -> Option<darner_shader::emit::HostShader>,
+) -> Result<Translated, String> {
     use darner_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -263,9 +290,13 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = if masked {
-        crate::shader_cache::host_shader_masked(container)?
+        crate::shader_cache::host_shader_masked(container)
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader(container)
+    };
+    let host = match host {
+        Ok(host) => host,
+        Err(e) => without(&programs).ok_or(e)?,
     };
     let (stores, stores_by_address) = store_kinds(&programs);
     let threads = programs.iter().find_map(|p| match &p.io {

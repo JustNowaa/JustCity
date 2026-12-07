@@ -68,6 +68,11 @@ pub(super) trait Work: Send {
     fn folded(&self) -> bool {
         false
     }
+    /// For an asking made ahead (JustCity): a folded one whose parts are known to be one
+    /// submission with no wait of its own (its lists are translated, none of them cut).
+    fn plain(&self) -> bool {
+        false
+    }
     /// For an asking made ahead ([`crate::askline`]): of a submission, the
     /// ranges of title memory its lists refresh, added to `out` (`Some(true)`);
     /// `Some(false)`: no submission; `None`: not known now.
@@ -334,12 +339,19 @@ impl<W: Work> Lane<W> {
                 refused.push(e.number);
                 continue;
             }
-            if e.what.folded() || e.what.ask().is_some() {
+            // JustCity: with thin lists every submission waiting is folded until our thread
+            // takes it up, so none but one a step was ever asked ahead (2.6 of 22 a frame, house
+            // scene, 2026-12-07). One whose lists are translated and not cut is as good as a
+            // submission: the title wrote what it reads before it submitted it.
+            if if e.what.folded() { !e.what.plain() } else { e.what.ask().is_some() } {
                 blocked.push(e.queue);
                 refused.push(e.number);
                 continue;
             }
             if e.number < after {
+                continue;
+            }
+            if out.len() >= most && !out.iter().any(|o| o.0 == e.number) {
                 continue;
             }
             let mut ranges = Vec::new();
@@ -541,6 +553,10 @@ impl<W: Work> Lane<W> {
         // takes anything out, and what comes in goes to the end.)
         // Whether anything was taken along with it.
         let mut joined = false;
+        // JustCity: the highest number of the submissions prepared together, and whether a wait
+        // was taken along (then no answer made ahead is used, as before).
+        let mut highest = entry.number;
+        let mut waited = false;
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
@@ -566,6 +582,10 @@ impl<W: Work> Lane<W> {
             match entry.what.take_along(what) {
                 Ok(run) => {
                     joined = true;
+                    if run {
+                        highest = highest.max(number);
+                    }
+                    waited |= waits;
                     runs += usize::from(run);
                     mark = mark.max(theirs);
                     if waits {
@@ -587,7 +607,13 @@ impl<W: Work> Lane<W> {
         // with others taken along (their numbers differ, some may have come
         // behind a wait) uses none.
         if crate::askline::on() {
-            crate::askline::serving((!joined && !forced && runs > 0).then_some(entry.number));
+            // JustCity: submissions prepared together use the answer made for the highest of
+            // them (`DARNER_ASK_LINE_JOINED=0`: none, as it was). It was askable only with
+            // nothing standing before it in its queue, so every lower one of the group was in
+            // the line by then, and the title had written what the whole group reads.
+            let _ = joined;
+            let number = if askline_joined() { (!waited).then_some(highest) } else { (!joined).then_some(entry.number) };
+            crate::askline::serving(number.filter(|_| !forced && runs > 0));
             crate::askline::line_moved();
         }
         entry.what.go(forced);
@@ -662,9 +688,31 @@ impl Work for Job {
         matches!(self, Job::Lists(..))
     }
 
+    fn plain(&self) -> bool {
+        match self {
+            Job::Lists(_, recordings) => {
+                askline_joined() && recordings.iter().all(|r| r.done() && !crate::list::cut_list(r.back()))
+            }
+            _ => false,
+        }
+    }
+
     fn ask_ranges(&self, out: &mut Vec<(usize, usize)>) -> Option<bool> {
         let (lists, order) = match self {
             Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => (lists, order),
+            Job::Lists(_, recordings) => {
+                if !self.plain() {
+                    return None;
+                }
+                for r in recordings.iter() {
+                    if let Some(host) = crate::list::host_list_held(r.back())
+                        && !crate::host::refresh_spans(host, out)
+                    {
+                        return None;
+                    }
+                }
+                return Some(true);
+            }
             _ => return Some(false),
         };
         for &i in order {
@@ -947,6 +995,13 @@ const JOINED: usize = 10;
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
 
+/// Whether submissions prepared together use an asking made ahead (`DARNER_ASK_LINE_JOINED`; on
+/// unless `0`; JustCity).
+fn askline_joined() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_ASK_LINE_JOINED").as_deref() != Ok("0"))
+}
+
 /// How many submissions may be in the line when a submit call returns
 /// (`DARNER_SUBMIT_DEPTH`; 64: about two frames of the title's).
 fn runs_most() -> usize {
@@ -1056,6 +1111,10 @@ pub(super) fn waiting_ranges(after: u64, most: usize) -> Vec<(u64, Vec<(usize, u
 /// Something a queue may stand at moved.
 pub(super) fn wake() {
     LANE.wake();
+    // JustCity: a translation that ended makes its submission askable ahead.
+    if askline_joined() {
+        crate::askline::line_moved();
+    }
 }
 
 /// This thread does work the line waits for.

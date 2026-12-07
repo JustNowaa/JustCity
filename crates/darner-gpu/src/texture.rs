@@ -61,6 +61,10 @@ pub(crate) struct Staging {
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
     holds: Arc<crate::resource::Holds>,
+    /// JustCity (`DARNER_LARP_MIPS=2`): the texture, and what named the bytes of its
+    /// range when this was made (`crate::larpmips::stamp`; 0: no range of the layer's, or
+    /// one not known to hold still). Every read of it is later than that.
+    larp: (usize, u64),
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
@@ -2695,6 +2699,15 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        // JustCity: the range's bytes were the same from before this was made until now,
+        // so the digest is theirs as they are ([`larp_same`]).
+        if let (Some(hash), (resource, stamp)) = (hash, self.larp)
+            && stamp != 0
+            && crate::larpmips::stamp(self.memory as usize) == stamp
+        {
+            larp_learnt(resource, stamp, self.first, hash);
+            crate::larpmips::LOOKS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -3076,6 +3089,7 @@ impl Staging {
             crate::descriptor::host::read_short(start);
         } else {
             crate::descriptor::host::read_all(start);
+            crate::texevents::filled(start);
         }
         size
     }
@@ -3327,12 +3341,81 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
+    // JustCity (`DARNER_LARP_MIPS=2`): a range of the layer's whose bytes are the ones
+    // whose digest is known ([`larp_same`]) is not read again.
+    let stamp = if crate::larpmips::on() { crate::larpmips::stamp(memory as usize) } else { 0 };
+    if stamp != 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(known) = larp_same(resource, stamp, from) {
+            crate::larpmips::LOOKS[0].fetch_add(1, Relaxed);
+            crate::larpmips::LOOKS[1].fetch_add(size as u64, Relaxed);
+            return known == held;
+        }
+        crate::larpmips::LOOKS[2].fetch_add(1, Relaxed);
+        crate::larpmips::LOOKS[3].fetch_add(size as u64, Relaxed);
+    }
     with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
+        let there = crate::host::read_there(memory, read);
+        if there == 0 {
             return false;
         }
-        digest(read) == held
+        let now = digest(read);
+        // (The stamp was taken before the read: a read landing meanwhile gave the range
+        // another, and this one names nothing any more.)
+        if stamp != 0 && there >= size {
+            larp_learnt(resource as usize, stamp, from, now);
+        }
+        now == held
     })
+}
+
+/// JustCity (`DARNER_LARP_MIPS=2`, `crate::larpmips`): per texture placed in a range of
+/// the layer's, the digest of its memory from a level on while the range's bytes were the
+/// ones a stamp names (`crate::larpmips::Model::stamp`). A range's bytes change by the
+/// storage reads the layer hands out alone, and each gives it a new stamp: with the stamp
+/// still the range's, the digest is that of the bytes there now, and [`unchanged`] is
+/// answered with no read. The title streams a texture between the same level sets over
+/// and over (16,500 changes in 10 s driving, 131,488 of 247,425 ranges handed out kept
+/// ones; RTX 4050, 2026-12-07), and each time the pass read and hashed the whole set to
+/// learn that its host copy held it.
+static LARP_SAME: Mutex<Option<std::collections::HashMap<usize, (u64, u32, Digest)>>> = Mutex::new(None);
+
+/// The digest of `resource`'s memory from level `from` on is `digest` while its range's
+/// stamp is `stamp`.
+fn larp_learnt(resource: usize, stamp: u64, from: u32, digest: Digest) {
+    let mut known = LARP_SAME.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_with(Default::default);
+    // (Resources placed are kept for the run; a bound all the same.)
+    if known.len() >= 1 << 19 {
+        known.clear();
+    }
+    known.insert(resource, (stamp, from, digest));
+}
+
+/// The digest learnt of `resource`'s memory from level `from` on under `stamp`.
+fn larp_same(resource: This, stamp: u64, from: u32) -> Option<Digest> {
+    let known = LARP_SAME.lock().unwrap_or_else(|e| e.into_inner());
+    let &(s, f, digest) = known.as_ref()?.get(&(resource as usize))?;
+    (s == stamp && f == from).then_some(digest)
+}
+
+/// JustCity: whether `resource`'s host copy is known to hold the bytes its range holds
+/// now, with no read ([`larp_same`]): the copy can be shown as it is.
+pub(crate) fn larp_copy_same(resource: This) -> bool {
+    if !crate::larpmips::on() {
+        return false;
+    }
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return false;
+    };
+    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let Some((memory, _)) = crate::resource::texture_memory(resource) else {
+        return false;
+    };
+    let stamp = crate::larpmips::stamp(memory as usize);
+    stamp != 0 && larp_same(resource, stamp, from) == Some(held)
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -3783,6 +3866,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         read,
         serial: copy.serial,
         holds: copy.holds.clone(),
+        larp: (resource as usize, if crate::larpmips::on() { crate::larpmips::stamp(memory as usize) } else { 0 }),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: upload_bytes,
         memory,

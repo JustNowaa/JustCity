@@ -41,6 +41,170 @@ const PARAMETER: u32 = 6;
 // Description types.
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
+const QUERY_JITTER_PHASE_COUNT: u64 = 0x1_0004;
+const QUERY_JITTER_OFFSET: u64 = 0x1_0005;
+
+/// `ffxQueryDescUpscaleGetJitterPhaseCount`: the render and output widths,
+/// and where the count goes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct QueryPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out: *mut i32,
+}
+
+/// `ffxQueryDescUpscaleGetJitterOffset`: the frame's index, the phase count,
+/// and where the offset goes (render pixels, -0.5 to 0.5).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct QueryJitterOffset {
+    header: Header,
+    index: i32,
+    phase_count: i32,
+    out_x: *mut f32,
+    out_y: *mut f32,
+}
+
+const _: () = assert!(size_of::<QueryPhaseCount>() == 0x20);
+const _: () = assert!(size_of::<QueryJitterOffset>() == 0x28);
+
+/// Who answers the title's jitter queries while DLSS takes its upscalings
+/// (`DARNER_FFX_QUERY`, read once).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Queries {
+    /// `title`: its own FidelityFX DLL, whatever it says (as before
+    /// 2026-12-07).
+    Title,
+    /// Unset or `auto`: its own DLL; ours where that fails or names no phase.
+    Auto,
+    /// `own`: ours always, as larp answers them on a DLSS context.
+    Own,
+}
+
+fn queries_of(value: Option<&str>) -> Queries {
+    match value.map(str::trim) {
+        Some("title") | Some("0") => Queries::Title,
+        Some("own") | Some("1") => Queries::Own,
+        _ => Queries::Auto,
+    }
+}
+
+fn queries() -> Queries {
+    static ASKED: std::sync::OnceLock<Queries> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| queries_of(std::env::var("DARNER_FFX_QUERY").ok().as_deref()))
+}
+
+/// FSR's jitter phase count: 8 times the ratio of the pixel areas. After
+/// larp (GPL-3.0-or-later, `crates/larp-gpu/src/dlss.rs`, `query`), which
+/// answers the title so on a DLSS context; the formula is the FidelityFX
+/// SDK's (`ffxFsr3GetJitterPhaseCount`, MIT).
+fn phase_count(render_width: u32, display_width: u32) -> Option<i32> {
+    if render_width == 0 || display_width == 0 {
+        return None;
+    }
+    let count = (8.0f32 * (display_width as f32 / render_width as f32).powf(2.0)) as i32;
+    (count > 0).then_some(count)
+}
+
+/// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`), as larp has it
+/// (GPL-3.0-or-later, `crates/larp-gpu/src/dlss.rs`).
+fn halton(index: i32, base: i32) -> f32 {
+    let (mut f, mut result) = (1.0f32, 0.0f32);
+    let mut current = index;
+    while current > 0 {
+        f /= base as f32;
+        result += f * (current % base) as f32;
+        current = (current as f32 / base as f32).floor() as i32;
+    }
+    result
+}
+
+/// FSR's jitter offset of frame `index` in a sequence of `count`, as larp
+/// answers it (as above): Halton (2, 3) less a half.
+fn jitter_offset(index: i32, count: i32) -> Option<[f32; 2]> {
+    if count <= 0 {
+        return None;
+    }
+    let i = index.rem_euclid(count) + 1;
+    Some([halton(i, 2) - 0.5, halton(i, 3) - 0.5])
+}
+
+/// A jitter query (`ffxQuery`) while the layer serves the title's FidelityFX:
+/// answered by `own`, the title's DLL, or by us ([`Queries`]); the answers
+/// are said, each different one once (a still jitter starts here: a phase
+/// count of 0 or a failed query leaves the title nothing to step through).
+/// `None`: not a jitter query, or one without its out pointers.
+fn jitter_query(desc: *mut Header, kind: u64, own: impl FnOnce() -> u32) -> Option<u32> {
+    let mode = if streamline::upscaling() { queries() } else { Queries::Title };
+    let said = |text: String| {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut all = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() < 24 && !all.contains(&text) {
+            tracing::info!("FidelityFX: {text} (DARNER_FFX_QUERY=title: its DLL always, own: ours always)");
+            all.push(text);
+        }
+    };
+    match kind {
+        QUERY_JITTER_PHASE_COUNT => {
+            // SAFETY: a phase count query, by its type.
+            let q = unsafe { desc.cast::<QueryPhaseCount>().read() };
+            if q.out.is_null() {
+                return None;
+            }
+            let ours = phase_count(q.render_width, q.display_width);
+            let (code, phases, by) = match (mode, ours) {
+                (Queries::Own, Some(n)) => (OK, Some(n), "ours"),
+                _ => {
+                    let code = own();
+                    // SAFETY: the title's out pointer, which the DLL may have written.
+                    let got = unsafe { q.out.read_unaligned() };
+                    match ours {
+                        Some(n) if mode == Queries::Auto && (code != OK || got <= 0) => (OK, Some(n), "ours, the title's DLL having failed or named none"),
+                        _ => (code, (code == OK).then_some(got), "the title's DLL"),
+                    }
+                }
+            };
+            if let (Some(n), true) = (phases, by != "the title's DLL") {
+                // SAFETY: the title's out pointer.
+                unsafe { q.out.write_unaligned(n) };
+            }
+            said(format!(
+                "the title asked its jitter phase count for a render {} wide shown {} wide: {} phases, code {code}, answered by {by}",
+                q.render_width,
+                q.display_width,
+                phases.map_or("no".to_owned(), |n| n.to_string())
+            ));
+            Some(code)
+        }
+        QUERY_JITTER_OFFSET => {
+            // SAFETY: a jitter offset query, by its type.
+            let q = unsafe { desc.cast::<QueryJitterOffset>().read() };
+            if q.out_x.is_null() || q.out_y.is_null() {
+                return None;
+            }
+            let ours = jitter_offset(q.index, q.phase_count);
+            let (code, by) = match (mode, ours) {
+                (Queries::Own, Some(_)) => (OK, "ours"),
+                _ => {
+                    let code = own();
+                    if code != OK && mode == Queries::Auto && ours.is_some() { (OK, "ours, the title's DLL having failed") } else { (code, "the title's DLL") }
+                }
+            };
+            if let (Some([x, y]), true) = (ours, by != "the title's DLL") {
+                // SAFETY: the title's out pointers.
+                unsafe {
+                    q.out_x.write_unaligned(x);
+                    q.out_y.write_unaligned(y);
+                }
+            }
+            said(format!("the title asks its jitter offsets through the API (a sequence of {} phases): code {code}, answered by {by}", q.phase_count));
+            Some(code)
+        }
+        _ => None,
+    }
+}
 
 
 /// Preflights the signed PC upscaler on the render device before using its path.
@@ -342,7 +506,13 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&kind) && seen.len() < 32 {
             seen.push(kind);
-            tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX: the title asks a query of this kind (answered by its own DLL)");
+            tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX: the title asks a query of this kind (answered by its own DLL, but for the jitter queries: DARNER_FFX_QUERY)");
+        }
+        drop(seen);
+        // SAFETY: the title's own function, with its arguments.
+        let own = || unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) };
+        if let Some(code) = jitter_query(desc, kind, own) {
+            return code;
         }
     }
     // SAFETY: the title's own function, with its arguments.
@@ -477,6 +647,34 @@ mod tests {
         assert_eq!(offset_of!(DispatchUpscale, reset), 0x198);
         assert_eq!(offset_of!(DispatchUpscale, camera_near), 0x19c);
         assert_eq!(offset_of!(DispatchUpscale, flags), 0x1ac);
+        assert_eq!(offset_of!(QueryPhaseCount, display_width), 0x14);
+        assert_eq!(offset_of!(QueryPhaseCount, out), 0x18);
+        assert_eq!(offset_of!(QueryJitterOffset, phase_count), 0x14);
+        assert_eq!(offset_of!(QueryJitterOffset, out_y), 0x20);
+    }
+
+    /// The jitter queries as FSR answers them: the phase count of the run of
+    /// 2026-12-07 (1267 wide shown 1920 wide), and offsets that step through
+    /// the pixel and come round.
+    #[test]
+    fn jitter_queries_are_answered_as_fsr_does() {
+        assert_eq!(phase_count(1267, 1920), Some(18));
+        assert_eq!(phase_count(1280, 1920), Some(18));
+        assert_eq!(phase_count(1920, 1920), Some(8));
+        assert_eq!(phase_count(0, 1920), None);
+        assert_eq!(phase_count(1920, 0), None);
+        assert_eq!(jitter_offset(0, 0), None);
+        assert_eq!(jitter_offset(0, 18), Some([0.0, 1.0 / 3.0 - 0.5]));
+        assert_eq!(jitter_offset(1, 18), Some([-0.25, 2.0 / 3.0 - 0.5]));
+        assert_eq!(jitter_offset(18, 18), jitter_offset(0, 18));
+        assert_eq!(jitter_offset(-1, 18), jitter_offset(17, 18));
+        let all: Vec<[f32; 2]> = (0..18).map(|i| jitter_offset(i, 18).unwrap()).collect();
+        assert!(all.iter().all(|o| o.iter().all(|v| (-0.5..0.5).contains(v))));
+        assert!(all.iter().enumerate().all(|(i, a)| all[i + 1..].iter().all(|b| a != b)), "18 different offsets");
+        assert_eq!(queries_of(None), Queries::Auto);
+        assert_eq!(queries_of(Some("auto")), Queries::Auto);
+        assert_eq!(queries_of(Some(" own ")), Queries::Own);
+        assert_eq!(queries_of(Some("title")), Queries::Title);
     }
 
     fn resource(at: usize, state: u32) -> Resource {

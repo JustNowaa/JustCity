@@ -4627,6 +4627,13 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     ok
 }
 
+/// JustCity (`DARNER_LARP_MIPS=2`, `crate::larpmips`): memory of the layer's that the title
+/// places textures in is given back as the title's own is ([`title_virtual_free`]: what the
+/// GPU side noted of it goes first). Whether the system took it.
+pub(crate) fn layer_virtual_free(at: usize, size: usize, kind: u32) -> bool {
+    title_virtual_free(at as *mut c_void, size, kind) != 0
+}
+
 /// The title's own `VirtualQuery`, while views are kept in the books alone
 /// ([`soft_views`]): such a view at the address is a view to the title, not
 /// the placeholder the host has.

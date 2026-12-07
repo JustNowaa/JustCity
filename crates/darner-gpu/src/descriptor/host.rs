@@ -848,6 +848,41 @@ static ARRIVED_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The most starts kept between two passes (a pass that does not come keeps no more).
 const ARRIVED_MOST: usize = 16_384;
 
+/// JustCity (`DARNER_LARP_MIPS=2`): title slots (their heap, their index) written with a
+/// view of a placed texture whose host copy is known to hold its range's bytes
+/// (`crate::texture::larp_copy_same`: a kept range the title has again), for the next
+/// texture pass of their heap to take before every other slot
+/// (`crate::draw`, [`larp_first_take`]). The pass makes such a slot with no read and no
+/// upload; in its turn among the slots due it waited 0.8 to 2.9 frames, 8.6 in a busy
+/// window (RTX 4050, 2026-12-07). Not made at the write itself: the write holds the
+/// slot's lock on a title thread, and the making (`HostHeap::mirror`) takes that lock,
+/// the views', the queue's and the lists' in the pass's order.
+static LARP_FIRST: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+fn larp_first(heap: u64, index: u32) {
+    let mut first = LARP_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    if first.len() < ARRIVED_MOST {
+        first.push((heap, index));
+        crate::larpmips::LOOKS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The slots of `heap` noted by [`LARP_FIRST`] since the last call.
+pub(crate) fn larp_first_take(heap: u64) -> Vec<u32> {
+    let mut first = LARP_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    if first.is_empty() {
+        return Vec::new();
+    }
+    let mut taken = Vec::new();
+    first.retain(|&(of, index)| {
+        if of == heap {
+            taken.push(index);
+        }
+        of != heap
+    });
+    taken
+}
+
 /// The title swapped levels in for the texture at `start` ([`ARRIVED`]).
 pub(crate) fn arrived(start: u64) {
     ARRIVED_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5743,6 +5778,18 @@ impl HostHeap {
             _ => false,
         };
         self.queue_texture_inner(index, texture, seen, frame, batch.as_deref_mut());
+        // JustCity (`DARNER_LARP_MIPS=2`): one whose host copy is known to hold its
+        // range's bytes goes first in the heap's next texture pass ([`LARP_FIRST`]).
+        if texture
+            && crate::larpmips::on()
+            && let Some(View::Placed(false, resource, desc)) = view
+            && resource[0] != 1
+        {
+            let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if crate::resource::texture_at_made(at, resource).is_some_and(crate::texture::larp_copy_same) {
+                larp_first(self.id, index);
+            }
+        }
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a

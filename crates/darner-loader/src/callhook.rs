@@ -178,6 +178,52 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Replaces title functions whole (JustCity, `darner_hle::larpmips`; after larp's
+/// `larp_loader::replace`, GPL-3.0-or-later): each entry, whose first bytes must be its
+/// prologue (whole instructions, at least 5 bytes), becomes a jump to its routine, which has
+/// the function's signature and returns to the function's caller; nothing of the original
+/// runs. All or none: every prologue is compared and every jump's thunk placed before the
+/// first entry is written. `Err` carries how many entries were written before it (0 unless
+/// the system refused a write half way, after which the image is half changed).
+///
+/// # Safety
+/// Each entry is mapped title code that no thread runs yet, with no jump into the middle of
+/// its prologue; each routine is a function of the replaced one's arguments and result.
+pub unsafe fn replace_entries(list: &[(usize, &[u8], usize)]) -> std::result::Result<(), (usize, anyhow::Error)> {
+    let mut jumps = Vec::with_capacity(list.len());
+    for &(entry, prologue, routine) in list {
+        let checked = (|| {
+            if prologue.len() < 5 {
+                bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+            }
+            // SAFETY: the caller's mapped code.
+            let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+            if found != prologue {
+                bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+            }
+            // jmp [rip]; the routine.
+            let mut code = vec![0xFF, 0x25, 0, 0, 0, 0];
+            code.extend((routine as u64).to_le_bytes());
+            let thunk = place(entry, &code)?;
+            let mut jump = vec![0xE9];
+            jump.extend(rel32(entry + 5, thunk)?);
+            jump.resize(prologue.len(), 0x90);
+            Ok(jump)
+        })();
+        match checked {
+            Ok(jump) => jumps.push(jump),
+            Err(e) => return Err((0, e)),
+        }
+    }
+    for (written, (&(entry, ..), jump)) in list.iter().zip(&jumps).enumerate() {
+        // SAFETY: the caller's promise.
+        if let Err(e) = unsafe { write_code(entry, jump) } {
+            return Err((written, e));
+        }
+    }
+    Ok(())
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -303,6 +349,33 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    extern "C" fn in_place_of(a: u64, b: u64) -> u64 {
+        a * b
+    }
+
+    #[test]
+    fn replaced_entries_run_their_routines_and_all_or_none_are_written() {
+        // push rsi; push rdi; push rbx; sub rsp,0x20 | lea rax,[rcx+rdx] |
+        // add rsp,0x20; pop rbx; pop rdi; pop rsi; ret
+        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        let mut code = prologue.to_vec();
+        code.extend([0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3]);
+        let near = in_place_of as *const () as usize;
+        let (first, second) = (code_page(near, &code), code_page(near, &code));
+        let routine = in_place_of as *const () as usize;
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(first) };
+        let g: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(second) };
+        // The second's prologue is not the one named: neither is written.
+        let wrong = [0x55, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        // SAFETY: our pages, not running.
+        let refused = unsafe { replace_entries(&[(first, &prologue, routine), (second, &wrong, routine)]) };
+        assert_eq!(refused.unwrap_err().0, 0);
+        assert_eq!((f(6, 7), g(6, 7)), (13, 13));
+        // SAFETY: as above.
+        unsafe { replace_entries(&[(first, &prologue, routine), (second, &prologue, routine)]) }.unwrap();
+        assert_eq!((f(6, 7), g(5, 5)), (42, 25));
     }
 
     #[test]

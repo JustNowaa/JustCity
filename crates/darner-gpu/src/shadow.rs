@@ -6144,7 +6144,14 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !crate::hwrt::requested() && std::env::var_os("DARNER_WC_NO_BACK").is_some_and(|v| v == "1"))
+    // JustCity (2026-12-07): `DARNER_HWRT_WC_NO_BACK=1` keeps the rule with hardware ray tracing
+    // too (an experiment: on an RTX 4050 the write-back was 18-35 MB and 30-55 ms of every frame
+    // with ray tracing on, 1 MB and 14 ms without; it was turned off there because the lighting
+    // blinked with writes left on the card, see `unified_back`).
+    *ON.get_or_init(|| {
+        let with_rt = std::env::var_os("DARNER_HWRT_WC_NO_BACK").is_some_and(|v| v == "1");
+        (with_rt || !crate::hwrt::requested()) && std::env::var_os("DARNER_WC_NO_BACK").is_some_and(|v| v == "1")
+    })
 }
 
 /// With `DARNER_UNIFIED_BACK`: whether the write-combined size rule takes
@@ -6353,6 +6360,365 @@ fn send_changed() -> bool {
 /// written since.
 fn keep_left() -> bool {
     crate::toggled!("DARNER_WC_KEEP_LEFT")
+}
+
+/// `DARNER_TAKE_ONCE` (off unless `1` or `check`): a part of a page that a
+/// host copy took since the title last wrote the page is not read from title
+/// memory again.
+///
+/// After larp (GPL-3.0-or-later, a fork of VIctory),
+/// `crates/larp-gpu/src/finals.rs` (`refresh`, `missing`, `Held`): a copy
+/// takes the bytes of a range once per generation of it, by the byte ranges
+/// it holds, and from then on does not copy them again. larp's generations
+/// are the title's own statements (its detours of the title's lock, unlock,
+/// creation and release); here a page's generation is the last write-watch
+/// asking that found the title writing it, which the layer already has
+/// ([`Cover`], kept until now only by copies whose shader writes stay on
+/// the card, and only to send less: [`keep_left`]). No code of larp's is
+/// copied here; the rule is.
+///
+/// What it changes in [`Shadow::copy_stale`]: `copied` notes a page only
+/// when a refresh took all of it the buffer has, so a page a range holds in
+/// part looked never taken and was read (and compared, or written into the
+/// copy) again at every refresh whose range the two slots and the memo did
+/// not hold. With `1` every copy keeps the cover for such pages, and a part
+/// the cover holds is passed over: not read, not compared, not sent. What
+/// the cover does not hold (never taken, the page written since, or its
+/// entry forgotten) is taken exactly as before. `check` keeps the cover and
+/// counts, and reads everything as before.
+///
+/// What it assumes is what [`keep_left`] states: the write watch says the
+/// title wrote nothing in the page since those bytes were taken. The
+/// compare the copies of [`keep_left`] still made there is left out with
+/// `1`; with `check` the line says how many bytes it found to send.
+fn take_once() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    // Read once, here: the switch's value.
+    *MODE.get_or_init(|| take_once_mode(std::env::var("DARNER_TAKE_ONCE").ok().as_deref()))
+}
+
+const TAKE_ONCE_OFF: u8 = 0;
+const TAKE_ONCE_SKIP: u8 = 1;
+const TAKE_ONCE_CHECK: u8 = 2;
+
+/// The most pages a copy keeps a cover of for [`take_once`] alone; past
+/// that all are forgotten (and taken again, as without the switch).
+const TAKE_ONCE_MOST_PAGES: usize = 8192;
+
+fn take_once_mode(raw: Option<&str>) -> u8 {
+    match raw.map(str::trim) {
+        Some("1") => TAKE_ONCE_SKIP,
+        Some("check") => TAKE_ONCE_CHECK,
+        _ => TAKE_ONCE_OFF,
+    }
+}
+
+/// Since the last line of [`take_once_line`]; the places are
+/// [`take_once_stat`]'s.
+static TAKE_ONCE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+mod take_once_stat {
+    /// Refreshes that went through the walk of `Shadow::copy_stale`.
+    pub(super) const REFRESHES: usize = 0;
+    /// Of them, those with a part passed over; and those parts' bytes.
+    pub(super) const SKIPPING: usize = 1;
+    pub(super) const SKIPPED: usize = 2;
+    /// Bytes taken of pages never taken before (not held).
+    pub(super) const FIRST: usize = 3;
+    /// Bytes taken of pages the title wrote since they were taken.
+    pub(super) const WRITTEN: usize = 4;
+    /// Bytes of parts the cover held that were read all the same (`check`),
+    /// and of those what the compare found to send (copies of `keep_left`
+    /// only: the others have no such compare).
+    pub(super) const HELD_READ: usize = 5;
+    pub(super) const HELD_SENT: usize = 6;
+    /// Covers forgotten at `TAKE_ONCE_MOST_PAGES`.
+    pub(super) const FORGOTTEN: usize = 7;
+    /// Frames since the last line.
+    pub(super) const FRAMES: usize = 8;
+}
+
+/// What a refresh's runs took that was neither a first take nor a part held
+/// and read all the same: pages the title wrote since they were taken (cut
+/// to the parts written). `runs`: the bytes the runs took; a held part read
+/// all the same is in them only where it was not taken quietly.
+fn take_once_written(runs: usize, first: usize, held_in_runs: usize) -> usize {
+    runs.saturating_sub(first).saturating_sub(held_in_runs)
+}
+
+/// One refresh's counts for [`take_once_line`]: bytes passed over, taken
+/// for the first time, held and read all the same; and what its runs took.
+fn take_once_note(skipped: usize, first: usize, held_read: usize, held_in_runs: usize, runs: usize) {
+    use take_once_stat::*;
+    TAKE_ONCE[REFRESHES].fetch_add(1, Ordering::Relaxed);
+    if skipped != 0 {
+        TAKE_ONCE[SKIPPING].fetch_add(1, Ordering::Relaxed);
+        TAKE_ONCE[SKIPPED].fetch_add(skipped as u64, Ordering::Relaxed);
+    }
+    if first != 0 {
+        TAKE_ONCE[FIRST].fetch_add(first as u64, Ordering::Relaxed);
+    }
+    if held_read != 0 {
+        TAKE_ONCE[HELD_READ].fetch_add(held_read as u64, Ordering::Relaxed);
+    }
+    let written = take_once_written(runs, first, held_in_runs);
+    if written != 0 {
+        TAKE_ONCE[WRITTEN].fetch_add(written as u64, Ordering::Relaxed);
+    }
+}
+
+/// With the frame-rate line, every 10 seconds (`DARNER_TAKE_ONCE=1` or
+/// `check`): what took the new path and what was taken as before, and why.
+pub(crate) fn take_once_line(frames: f64) {
+    use take_once_stat::*;
+    let mode = take_once();
+    if mode == TAKE_ONCE_OFF {
+        return;
+    }
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    TAKE_ONCE[FRAMES].fetch_add(frames as u64, Ordering::Relaxed);
+    {
+        let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        match *since {
+            Some(at) if now.duration_since(at) < std::time::Duration::from_millis(9500) => return,
+            _ => *since = Some(now),
+        }
+    }
+    let s = TAKE_ONCE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64);
+    let frames = s[FRAMES].max(1.0);
+    let mb = |i: usize| s[i] / frames / 1e6;
+    tracing::info!(
+        "parts of pages a copy holds taken once (DARNER_TAKE_ONCE={}), per frame over {frames:.0} frames: {:.0} refreshes walked their \
+         pages; {:.0} of them passed over parts the copy held since the page's last write, {:.2} MB not read again (the new path); \
+         taken as before: {:.2} MB of pages never taken, {:.2} MB of pages the title wrote since, {:.2} MB held and read all the \
+         same ({}), of which the compare of copies that keep shader writes found {:.3} MB to send (0 is the premise); {:.0} \
+         covers forgotten at {TAKE_ONCE_MOST_PAGES} pages since the last line",
+        if mode == TAKE_ONCE_SKIP { "1" } else { "check" },
+        s[REFRESHES] / frames,
+        s[SKIPPING] / frames,
+        mb(SKIPPED),
+        mb(FIRST),
+        mb(WRITTEN),
+        mb(HELD_READ),
+        if mode == TAKE_ONCE_SKIP { "none with 1" } else { "check reads them" },
+        mb(HELD_SENT),
+        s[FORGOTTEN],
+    );
+    if mode == TAKE_ONCE_CHECK {
+        tracing::info!(
+            "pages the title wrote since their take, read again (DARNER_TAKE_ONCE=check), per frame over {frames:.0} frames, MB read by the \
+             copy's kind and the memory's class, and in brackets MB of it that were the same bytes as at the copy's last read of that \
+             part (a first read of a part counts as different): {}",
+            take_split::text(frames)
+        );
+        tracing::info!(
+            "takes of title memory into copies (DARNER_TAKE_ONCE=check), per frame over {frames:.0} frames, first takes and takes again, \
+             timed on the threads that make them (their sum, not the submitting thread's wait; set it beside the preparing line's \
+             refreshes ms): {}",
+            take_split::timed_text(frames)
+        );
+    }
+}
+
+/// `DARNER_TAKE_ONCE=check`: of the bytes read again because their page was
+/// written since the copy took it, how many are the bytes the copy read
+/// there the last time, by the copy's kind and the memory's class. Count
+/// only: each part read is fingerprinted beside the take (one more read of
+/// it, so a `check` run is slower than a plain one).
+mod take_split {
+    use super::{AtomicU64, Mutex, Ordering, PAGE, mem_class};
+    use std::collections::HashMap;
+
+    /// A window written straight into its tiles (page buffers); a copy in
+    /// the card's memory; any other copy.
+    pub(super) const TILES: usize = 0;
+    pub(super) const CARD: usize = 1;
+    pub(super) const OTHER: usize = 2;
+    pub(super) const KINDS: [&str; 3] = ["windows written into their tiles", "copies in the card's memory", "other copies"];
+
+    /// Bytes read, and of them bytes the same as at the last read, by kind
+    /// and class; since the last line.
+    pub(super) static READ: [[[AtomicU64; 2]; mem_class::COUNT]; 3] =
+        [const { [const { [const { AtomicU64::new(0) }; 2] }; mem_class::COUNT] }; 3];
+
+    /// By kind, since the last line: takes (first ones too), their bytes,
+    /// and the nanoseconds they took on the threads that made them.
+    pub(super) static TIMED: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+    /// The takes' line: per frame and kind, how many, their MB, the
+    /// milliseconds summed over the threads that made them, and the rate.
+    pub(super) fn timed_text(frames: f64) -> String {
+        KINDS
+            .iter()
+            .enumerate()
+            .map(|(kind, name)| {
+                let [takes, bytes, ns] = [0, 1, 2].map(|i| TIMED[kind][i].swap(0, Ordering::Relaxed) as f64);
+                format!(
+                    "{name}: {:.0} takes, {:.2} MB, {:.2} ms ({:.1} us a take, {:.2} GB/s)",
+                    takes / frames,
+                    bytes / frames / 1e6,
+                    ns / frames / 1e6,
+                    ns / 1e3 / takes.max(1.0),
+                    bytes / ns.max(1.0)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// The most parts remembered; past that all are forgotten (their next
+    /// read counts as different).
+    const MOST: usize = 2 << 20;
+
+    /// By copy and page: the part of the page last read and its fingerprint.
+    static SEEN: Mutex<Option<HashMap<(usize, usize), (u32, u32, u64)>>> = Mutex::new(None);
+
+    /// A fingerprint of `bytes` (not for anything but telling two reads of
+    /// the same part apart).
+    pub(super) fn fingerprint(bytes: &[u8]) -> u64 {
+        let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ bytes.len() as u64;
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            h = (h ^ w).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
+        }
+        for &b in words.remainder() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h ^ (h >> 32)
+    }
+
+    /// Whether the part `[a, b)` (offsets in its page) of `page` of `copy`
+    /// had this fingerprint at its last read; and notes this read.
+    pub(super) fn same(seen: &mut HashMap<(usize, usize), (u32, u32, u64)>, copy: usize, page: usize, a: u32, b: u32, print: u64) -> bool {
+        if seen.len() >= MOST {
+            seen.clear();
+        }
+        seen.insert((copy, page), (a, b, print)) == Some((a, b, print))
+    }
+
+    /// `[from, to)` of title memory is read again for `copy` (of `kind`).
+    pub(super) fn note(copy: usize, kind: usize, from: usize, to: usize) {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let class = super::class_pieces(from as u64, 1).first().map_or(mem_class::UNKNOWN, |p| p.2);
+        let (mut read, mut unchanged) = (0u64, 0u64);
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                // (Pages that are not there read as zeros, as the take reads them.)
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                let print = fingerprint(&title[..n]);
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if same(seen.get_or_insert_with(HashMap::new), copy, at / PAGE, (at % PAGE) as u32, (at % PAGE + n) as u32, print) {
+                    unchanged += n as u64;
+                }
+                read += n as u64;
+                at += n;
+            }
+        });
+        READ[kind][class][0].fetch_add(read, Ordering::Relaxed);
+        READ[kind][class][1].fetch_add(unchanged, Ordering::Relaxed);
+    }
+
+    /// The line's text, per frame: each kind's classes that read anything.
+    pub(super) fn text(frames: f64) -> String {
+        let mut kinds = Vec::new();
+        for (kind, name) in KINDS.iter().enumerate() {
+            let classes: Vec<String> = mem_class::NAMES
+                .iter()
+                .enumerate()
+                .filter_map(|(class, class_name)| {
+                    let [read, same] = [0, 1].map(|i| READ[kind][class][i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+                    (read >= 0.005).then(|| format!("{class_name} {read:.2} ({same:.2})"))
+                })
+                .collect();
+            if !classes.is_empty() {
+                kinds.push(format!("{name}: {}", classes.join(", ")));
+            }
+        }
+        if kinds.is_empty() { "nothing".to_owned() } else { kinds.join("; ") }
+    }
+}
+
+#[cfg(test)]
+mod take_once_tests {
+    use super::{Cover, TAKE_ONCE_CHECK, TAKE_ONCE_OFF, TAKE_ONCE_SKIP, take_once_mode, take_once_written};
+
+    #[test]
+    fn the_switch_is_off_unless_it_is_1_or_check() {
+        assert_eq!(take_once_mode(None), TAKE_ONCE_OFF);
+        assert_eq!(take_once_mode(Some("")), TAKE_ONCE_OFF);
+        assert_eq!(take_once_mode(Some("0")), TAKE_ONCE_OFF);
+        assert_eq!(take_once_mode(Some("on")), TAKE_ONCE_OFF);
+        assert_eq!(take_once_mode(Some("1")), TAKE_ONCE_SKIP);
+        assert_eq!(take_once_mode(Some(" 1 ")), TAKE_ONCE_SKIP);
+        assert_eq!(take_once_mode(Some("check")), TAKE_ONCE_CHECK);
+    }
+
+    /// What the skip rests on: a part is held only while every byte of it
+    /// was taken at or after the last asking that found the page written,
+    /// and a later write of the title's empties the page's cover.
+    #[test]
+    fn a_part_is_held_only_until_the_title_writes_its_page_again() {
+        let mut c = Cover::default();
+        c.written(0);
+        assert!(!c.holds(0x1100, 0x1200), "nothing taken yet");
+        c.took(0x1100, 0x1200);
+        assert!(c.holds(0x1100, 0x1200));
+        assert!(c.holds(0x1180, 0x11c0), "a part of what was taken");
+        assert!(!c.holds(0x1100, 0x1201), "a byte past what was taken");
+        assert!(!c.holds(0x10ff, 0x1200), "a byte before what was taken");
+        // An asking that found nothing new (the journal's same stamp, or none) leaves it.
+        c.written(0);
+        assert!(c.holds(0x1100, 0x1200));
+        c.written(7);
+        assert!(!c.holds(0x1100, 0x1200), "the title wrote the page: taken again");
+        c.took(0x1100, 0x1200);
+        c.written(7);
+        assert!(c.holds(0x1100, 0x1200), "the same write told again empties nothing");
+        // Two takes that touch are one range; two apart do not hold the gap.
+        c.took(0x1200, 0x1300);
+        assert!(c.holds(0x1100, 0x1300));
+        c.took(0x1400, 0x1500);
+        assert!(!c.holds(0x1100, 0x1500));
+        c.written(9);
+        assert!(!c.holds(0x1400, 0x1500));
+    }
+
+    #[test]
+    fn a_part_read_again_is_the_same_only_with_the_same_bounds_and_bytes() {
+        use super::take_split::{fingerprint, same};
+        let mut seen = std::collections::HashMap::new();
+        let (x, y) = (fingerprint(&[1u8; 4096]), fingerprint(&[2u8; 4096]));
+        assert_ne!(x, y);
+        assert_ne!(fingerprint(&[0u8; 9]), fingerprint(&[0u8; 10]), "the length is part of it");
+        let mut tail = [7u8; 13];
+        let before = fingerprint(&tail);
+        tail[12] = 8;
+        assert_ne!(before, fingerprint(&tail), "bytes past the last whole word too");
+        assert!(!same(&mut seen, 1, 5, 0, 4096, x), "a first read");
+        assert!(same(&mut seen, 1, 5, 0, 4096, x));
+        assert!(!same(&mut seen, 2, 5, 0, 4096, x), "another copy's first read");
+        assert!(!same(&mut seen, 1, 5, 0, 2048, x), "another part of the page");
+        assert!(!same(&mut seen, 1, 5, 0, 4096, x), "the part before was forgotten for it");
+        assert!(!same(&mut seen, 1, 5, 0, 4096, y), "other bytes");
+        assert!(same(&mut seen, 1, 5, 0, 4096, y));
+    }
+
+    #[test]
+    fn written_bytes_are_what_the_runs_took_less_first_takes_and_held_parts() {
+        assert_eq!(take_once_written(0, 0, 0), 0);
+        assert_eq!(take_once_written(4096, 4096, 0), 0);
+        assert_eq!(take_once_written(12288, 4096, 0), 8192);
+        assert_eq!(take_once_written(12288, 4096, 4096), 4096);
+        // (Pages written since are cut to their written parts: never below nothing.)
+        assert_eq!(take_once_written(512, 4096, 0), 0);
+    }
 }
 
 /// Of a page of a copy whose shader writes stay on the card ([`keep_left`]):
@@ -7387,6 +7753,64 @@ mod keep_left_tests {
         // Taken since that write: from here on nothing goes up for it.
         assert_eq!(t.refresh(counter, past, 3, &[(page, 2)]), []);
         drop(t.room);
+    }
+
+    /// `DARNER_TAKE_ONCE=1`, for a copy of either kind: a part of a page
+    /// taken again once the two slots and the memo forgot it, the title
+    /// having written nothing in the page, is not read (nothing goes up and
+    /// no byte is counted as copied); once the title writes the page it is
+    /// taken whole, as before, and then held again. `check` and off take it
+    /// as before.
+    #[test]
+    fn take_once_passes_over_a_part_held_since_the_pages_last_write() {
+        use super::{TAKE_ONCE_CHECK, TAKE_ONCE_OFF, TAKE_ONCE_SKIP};
+        let (a, b) = (0x100, 0x200);
+        for (left, once) in [(false, TAKE_ONCE_SKIP), (true, TAKE_ONCE_SKIP), (false, TAKE_ONCE_CHECK), (false, TAKE_ONCE_OFF)] {
+            let mut t = two(left);
+            let refresh = |t: &Two, a: usize, b: usize, now: u64, written: &[(usize, u64)]| {
+                let copied = t.copy.copy_stale_with(t.title + a, t.title + b, now, written, once);
+                let mut dirty = t.copy.take_dirty();
+                dirty.sort_unstable();
+                (super::joined(dirty), copied)
+            };
+            // First take: whole, with the switch or without.
+            assert_eq!(refresh(&t, a, b, 1, &[]), (vec![(a, b)], b - a));
+            assert!(t.side[a..b].iter().all(|&x| x == 0x11));
+            // Another part of the page, never taken: it goes up.
+            assert_eq!(refresh(&t, 0x400, 0x500, 2, &[]), (vec![(0x400, 0x500)], 0x100));
+            // The slots and the memo forget `[a, b)`.
+            let (c, d) = t.evicting(a, b, 0x800);
+            assert_eq!(refresh(&t, c, d, 3, &[]).0, [(c, d)]);
+            let again = refresh(&t, a, b, 4, &[]);
+            if once == TAKE_ONCE_SKIP {
+                assert_eq!(again, (vec![], 0), "held since the page's last write: not read again");
+                // A part of what is held, and a range over two held parts
+                // with a gap between them: the first is held, the second not.
+                let (c, d) = t.evicting(a, b, 0x900);
+                refresh(&t, c, d, 5, &[]);
+                assert_eq!(refresh(&t, a + 0x10, b - 0x10, 5, &[]).1, 0);
+                assert_eq!(refresh(&t, a, 0x500, 5, &[]).1, 0x500 - a, "bytes between two held parts were never taken");
+            } else {
+                assert_eq!(again, (vec![(a, b)], b - a), "as before");
+            }
+            // The title writes the page: taken again, whole.
+            let i = t.at(a + 8);
+            t.room[i] = 0x22;
+            let page = t.page(a);
+            let (c, d) = t.evicting(a, b, 0xa00);
+            refresh(&t, c, d, 6, &[]);
+            assert_eq!(refresh(&t, a, b, 7, &[(page, 7)]), (vec![(a, b)], b - a));
+            assert_eq!(t.side[a + 8], 0x22);
+            // Another range of the page taken after that write says nothing
+            // of one taken before it: `[0x400, 0x500)` is taken again.
+            assert_eq!(refresh(&t, 0x400, 0x500, 8, &[(page, 7)]).1, 0x100);
+            // Forgotten again, no write since those takes.
+            let (c, d) = t.evicting(a, b, 0xb00);
+            refresh(&t, c, d, 9, &[]);
+            let again = refresh(&t, a, b, 10, &[(page, 7)]);
+            assert_eq!(again.1 == 0, once == TAKE_ONCE_SKIP);
+            drop(t.room);
+        }
     }
 
     /// A change the write watch did not report still goes up, as the dwords
@@ -9826,6 +10250,11 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        self.copy_stale_with(from, to, now, written, take_once())
+    }
+
+    /// [`Shadow::copy_stale`] with [`take_once`]'s mode given (`once`).
+    fn copy_stale_with(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], once: u8) -> usize {
         let base = self.start as usize / PAGE;
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -9865,7 +10294,22 @@ impl Shadow {
         // the parts of pages to take again that were all taken since the
         // title last wrote the page. Only what differs goes up.
         let keep = self.card.is_some() && self.left.load(Ordering::Relaxed) && keep_left();
-        let mut cover = keep.then(|| self.cover.lock().unwrap_or_else(|e| e.into_inner()));
+        // `DARNER_TAKE_ONCE` ([`take_once`]): every copy keeps the cover, for
+        // the pages a range holds in part; what it holds is not read again.
+        let mut cover = (keep || once != TAKE_ONCE_OFF).then(|| self.cover.lock().unwrap_or_else(|e| e.into_inner()));
+        if !keep
+            && let Some(cover) = cover.as_mut()
+            && cover.len() > TAKE_ONCE_MOST_PAGES
+        {
+            // (Forgotten: those parts are taken again, as without the switch.)
+            cover.clear();
+            TAKE_ONCE[take_once_stat::FORGOTTEN].fetch_add(1, Ordering::Relaxed);
+        }
+        let (buffer_start, buffer_end) = (self.start as usize, (self.start + self.len) as usize);
+        // For [`take_once_line`]: bytes of parts held and passed over, bytes
+        // of pages taken for the first time, bytes of parts held and read all
+        // the same (with `check`, and the copies the skip leaves alone).
+        let (mut once_skipped, mut once_first, mut once_held_read, mut once_held_runs) = (0usize, 0usize, 0usize, 0usize);
         let mut quiet: Vec<(usize, usize)> = Vec::new();
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -9887,21 +10331,54 @@ impl Shadow {
             // the title last wrote the page; from here on it is, whatever
             // happens below.
             let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+            let needs = taken == 0 || write > taken;
+            // Whether the page's part in the range is all of the page the
+            // buffer has: it is then noted in `copied` once taken.
+            let stampable = (page * PAGE).max(buffer_start) >= from && ((page + 1) * PAGE).min(buffer_end) <= to;
             let held = cover.as_mut().is_some_and(|cover| {
+                // Of a copy that keeps the cover for `DARNER_TAKE_ONCE` alone:
+                // the pages held in part, and those taken now (their entry, if
+                // they have one, hears of the write). A page noted in `copied`
+                // and not written since needs neither.
+                if !keep && stampable {
+                    if needs && let Some(c) = cover.get_mut(&page) {
+                        c.written(write);
+                        c.took(a, b);
+                    }
+                    return false;
+                }
                 let c = cover.entry(page).or_default();
                 c.written(write);
                 let held = c.holds(a, b);
                 c.took(a, b);
                 held
             });
-            if taken == 0 || write > taken {
+            if needs && held && once == TAKE_ONCE_SKIP {
+                // All of the part was taken since the title last wrote the
+                // page: the copy holds those bytes, and they are not read
+                // again. (A page held whole is noted, as when it is taken.)
+                if stampable {
+                    stamp.push(page - base);
+                }
+                once_skipped += b - a;
+                if let Some((first, known)) = run.take() {
+                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                }
+                continue;
+            }
+            if needs {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                if stampable {
                     stamp.push(page - base);
                 }
                 if held {
+                    once_held_read += b - a;
+                    if !keep {
+                        once_held_runs += b - a;
+                    }
+                }
+                if held && keep {
                     if let Some((first, known)) = run.take() {
                         runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
                     }
@@ -9915,6 +10392,8 @@ impl Shadow {
                 let again = taken != 0;
                 if again {
                     again_at.push((page, taken));
+                } else if !held {
+                    once_first += b - a;
                 }
                 if let Some((first, known)) = run
                     && known != again
@@ -9943,8 +10422,12 @@ impl Shadow {
             self.take_all(runs)
         };
         drop(cover);
+        let taken_runs = bytes;
         for (a, b) in quiet {
             bytes += self.take_quiet(a, b);
+        }
+        if once != TAKE_ONCE_OFF {
+            take_once_note(once_skipped, once_first, once_held_read, once_held_runs, taken_runs);
         }
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
@@ -10120,6 +10603,35 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        // `DARNER_TAKE_ONCE=check`: what of a page written since its last
+        // take is the same bytes as then, by the copy's kind and the
+        // memory's class ([`take_split`]); count only.
+        if take_once() == TAKE_ONCE_CHECK {
+            let kind = if self.direct_paged().is_some() {
+                take_split::TILES
+            } else if self.card.is_some() {
+                take_split::CARD
+            } else {
+                take_split::OTHER
+            };
+            if known {
+                take_split::note(self as *const Shadow as usize, kind, from, to);
+            }
+            // The take alone, timed on the thread that makes it (the
+            // fingerprinting above is not in it).
+            let started = std::time::Instant::now();
+            let taken = self.take_plain(from, to, known);
+            let t = &take_split::TIMED[kind];
+            t[0].fetch_add(1, Ordering::Relaxed);
+            t[1].fetch_add(taken as u64, Ordering::Relaxed);
+            t[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return taken;
+        }
+        self.take_plain(from, to, known)
+    }
+
+    /// [`Shadow::take`]'s work.
+    fn take_plain(&self, from: usize, to: usize, known: bool) -> usize {
         #[cfg(feature = "diagnostics")]
         crate::backing::refreshed(from, to.saturating_sub(from));
         // `DARNER_PAGE_BUFFERS=3`: a window written straight into its tiles has no mirror to
@@ -10160,6 +10672,9 @@ impl Shadow {
             return self.copy(from, to);
         }
         let [looked, _, sent, _] = self.take_into(from, to, false);
+        if sent != 0 && take_once() != TAKE_ONCE_OFF {
+            TAKE_ONCE[take_once_stat::HELD_SENT].fetch_add(sent, Ordering::Relaxed);
+        }
         if crate::clobber::on() {
             crate::clobber::kept(looked, sent);
         }
@@ -10966,16 +11481,25 @@ impl Shadow {
         let frame = crate::frame::current();
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if seen.0 != frame {
-            let buffers: Vec<String> = seen
-                .1
-                .iter()
+            // JustCity (2026-12-07): the buffers with the most bytes fetched first (by address,
+            // the first 32 of some 260 a frame were small ones and the large ones went unnamed),
+            // and the frame's totals.
+            let mut most: Vec<(&u64, &(u64, u32, u64, u64))> = seen.1.iter().collect();
+            most.sort_by_key(|(_, v)| std::cmp::Reverse(v.2));
+            let (fetched_kb, written_kb) =
+                seen.1.values().fold((0u64, 0u64), |(f, w), v| (f + v.2, w + v.3));
+            let (fetched_kb, written_kb) = (fetched_kb >> 10, written_kb >> 10);
+            let buffers: Vec<String> = most
+                .into_iter()
                 .map(|(at, v)| format!("{at:#x}+{:#x}: {} pieces, {} fetched, {} written", v.0, v.1, v.2, v.3))
-                .take(32)
+                .take(16)
                 .collect();
             if !buffers.is_empty() {
                 tracing::info!(
                     frame = seen.0,
                     count = seen.1.len(),
+                    fetched_kb,
+                    written_kb,
                     buffers = ?buffers,
                     "walls trace: shader-written card buffers merged into title memory in this frame"
                 );
