@@ -369,8 +369,7 @@ impl Vlc {
     }
 
     #[inline(always)]
-    fn read(&self, bits: &mut Bits) -> i32 {
-        let v = bits.peek32();
+    fn lookup(&self, v: u32) -> (u32, i32) {
         let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
         let mut e = self.primary[p];
         if e & VLC_SUBTABLE_FLAG != 0 {
@@ -379,8 +378,29 @@ impl Vlc {
             let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
             e = self.sub[base + idx];
         }
-        bits.pos += (e >> 24) as usize;
-        (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
+        (e >> 24, (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS)
+    }
+
+    #[inline(always)]
+    fn read(&self, bits: &mut Bits) -> i32 {
+        let (len, sym) = self.lookup(bits.peek32());
+        bits.pos += len as usize;
+        sym
+    }
+}
+
+impl Vlc {
+    /// Reads a run-level code and its sign together: both coefficient
+    /// alphabets leave room in `peek32` for the following sign bit, so the
+    /// next lookup only depends on one reservoir shift. Escape (0) and
+    /// end-of-block (1) have no inline sign.
+    #[inline(always)]
+    fn read_run(&self, bits: &mut Bits) -> (usize, bool) {
+        let word = bits.peek32();
+        let (len, code) = self.lookup(word);
+        debug_assert!(len < 32);
+        bits.pos += len as usize + (code > 1) as usize;
+        (code as usize, (word << len) >> 31 == 0)
     }
 }
 
@@ -1057,11 +1077,10 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                let (code, negative) = codes.coef[table].read_run(b);
                 if code > 1 {
-                    offset += run[code as usize] as usize;
-                    let negative = !b.bit();
-                    let v = level[code as usize];
+                    offset += run[code] as usize;
+                    let v = level[code];
                     ch.coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
                     break;
@@ -1658,6 +1677,58 @@ mod tests {
                 };
                 let got_sym = t.read(&mut bits);
                 assert_eq!((got_sym, bits.pos), (exp_sym, exp_len as usize), "v={v:#010x}");
+            }
+        }
+    }
+
+    /// A run-level lookup consumes the sign bit with the code (when the code
+    /// has one), leaving the same reservoir and overread state as reading the
+    /// code and then the sign separately, including at the end of the data.
+    #[test]
+    fn run_lookup_consumes_only_normal_signs_including_at_eof() {
+        let c = codes();
+        let entries = [
+            COEF0_SYMS.iter().zip(COEF0_LENS).map(|(&s, l)| (s as i32, l)).collect::<Vec<_>>(),
+            COEF1.iter().map(|&(s, l)| (s as i32, l)).collect::<Vec<_>>(),
+        ];
+        for (table, entries) in entries.into_iter().enumerate() {
+            let mut prefix = 0u32;
+            for (symbol, len) in entries {
+                assert!(len < 32);
+                for sign in [0u32, 1] {
+                    for offset in [0usize, 3, 7, 29, 31] {
+                        let total = offset + usize::from(len) + 1;
+                        let mut bytes = vec![0u8; total.div_ceil(8) + 1];
+                        let mut put = |at: usize, n: u32, value: u32| {
+                            for i in 0..n as usize {
+                                if value >> (n as usize - 1 - i) & 1 == 1 {
+                                    bytes[(at + i) / 8] |= 1 << (7 - (at + i) % 8);
+                                }
+                            }
+                        };
+                        put(offset, u32::from(len), prefix >> (32 - len));
+                        put(offset + usize::from(len), 1, sign);
+                        for data in [bytes.as_slice(), &bytes[..bytes.len() - 1]] {
+                            for end in [total, total.saturating_sub(1)] {
+                                let mut slow = Bits { data, pos: offset, end };
+                                let mut fast = Bits { data, pos: offset, end };
+                                let code = c.coef[table].read(&mut slow);
+                                let (actual, negative) = c.coef[table].read_run(&mut fast);
+                                assert_eq!(actual, code as usize);
+                                if data.len() == bytes.len() {
+                                    assert_eq!(actual, symbol as usize);
+                                }
+                                if code > 1 {
+                                    assert_eq!(negative, !slow.bit());
+                                }
+                                assert_eq!(fast.consumed(), slow.consumed());
+                                assert_eq!(fast.overread(), slow.overread());
+                                assert_eq!(fast.peek32(), slow.peek32());
+                            }
+                        }
+                    }
+                }
+                prefix = prefix.wrapping_add(1 << (32 - len));
             }
         }
     }
