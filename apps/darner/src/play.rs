@@ -381,6 +381,19 @@ fn pc_ram_gb() -> Option<u64> {
     None
 }
 
+/// Whether `MIMALLOC_ALLOW_LARGE_OS_PAGES=1` should be put in the start's
+/// environment: more than 16 GB of RAM, no low-memory preset, and no value
+/// already inherited from the parent.
+fn large_os_pages_wanted(ram_gb: Option<u64>, low_memory: bool, inherited: bool) -> bool {
+    ram_gb.is_some_and(|gb| gb > 16) && !low_memory && !inherited
+}
+
+fn apply_large_os_pages(s: &mut BTreeMap<String, String>, ram_gb: Option<u64>, low_memory: bool, inherited: bool) {
+    if !s.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES") && large_os_pages_wanted(ram_gb, low_memory, inherited) {
+        s.insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".to_owned(), "1".to_owned());
+    }
+}
+
 /// Linux (Proton/Wine): the CPU mirrors (`DARNER_CARD_CPU_FILE`) go to tmpfs, `/dev/shm`, when
 /// the PC has more than [`LOW_RAM_GB`] of RAM and tmpfs has [`TMPFS_ROOM_GB`] free. Codeberg #144
 /// (RTX 5070 Ti, 32 GB, btrfs with zstd): ~3,800 mapped-shared mirror files on btrfs put 28-31% of
@@ -1510,6 +1523,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.entry((*k).to_owned()).or_insert_with(|| (*v).to_owned());
         }
     }
+    // `MIMALLOC_ALLOW_LARGE_OS_PAGES=1` on PCs with more than 16 GB of RAM, unless a
+    // low-memory preset or an explicit setting says otherwise. An inherited value wins.
+    // (mimalloc reads this once at process init; `darner play`'s own allocator is already
+    // initialized by the time settings are applied, so this reaches the preload and restart
+    // child processes and any run that inherits it; setting it before the first allocation
+    // would need `main.rs`.)
+    let low_memory = ultra
+        || s.contains_key("DARNER_VRAM_BUDGET_MB")
+        || s.contains_key("DARNER_MEMORY_CARD_MB");
+    let inherited = std::env::var_os("MIMALLOC_ALLOW_LARGE_OS_PAGES").is_some()
+        || menu.iter().any(|(k, _)| k == "MIMALLOC_ALLOW_LARGE_OS_PAGES");
+    apply_large_os_pages(&mut s, pc_ram_gb(), low_memory, inherited);
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set(ULTRA, if ultra { "1" } else { "0" });
@@ -2967,6 +2992,29 @@ mod tests {
             plain(r"D:\dump\game_scarlett_master.exe"),
             Path::new(r"D:\dump\game_scarlett_master.exe")
         );
+    }
+
+    #[test]
+    fn mimalloc_large_os_pages_follow_ram_and_respect_overrides() {
+        let mut s = BTreeMap::new();
+        apply_large_os_pages(&mut s, Some(32), false, false);
+        assert_eq!(s.get("MIMALLOC_ALLOW_LARGE_OS_PAGES").map(String::as_str), Some("1"));
+        // 16 GB or less: not set.
+        let mut s = BTreeMap::new();
+        apply_large_os_pages(&mut s, Some(16), false, false);
+        assert!(!s.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+        // Low-memory preset: not set.
+        let mut s = BTreeMap::new();
+        apply_large_os_pages(&mut s, Some(32), true, false);
+        assert!(!s.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+        // Inherited override (even "0") is respected.
+        let mut s = BTreeMap::new();
+        apply_large_os_pages(&mut s, Some(32), false, true);
+        assert!(!s.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+        // An explicit setting in the map wins.
+        let mut s = BTreeMap::from([("MIMALLOC_ALLOW_LARGE_OS_PAGES".to_owned(), "0".to_owned())]);
+        apply_large_os_pages(&mut s, Some(32), false, false);
+        assert_eq!(s.get("MIMALLOC_ALLOW_LARGE_OS_PAGES").map(String::as_str), Some("0"));
     }
 
     #[test]

@@ -233,6 +233,14 @@ impl Record {
         }
     }
 
+    /// Whether every byte its level set needs is in its memory as the title's reads left
+    /// it: no read open, nothing tainted or unread, and the pages its level set needs
+    /// committed. A growth whose commit failed, a read that failed or has not landed yet
+    /// leaves it false (upstream larp-more-better 82a3657, #4020).
+    fn complete(&self) -> bool {
+        self.reads.is_empty() && !self.tainted && !self.unread && self.committed >= pages(self.need(self.first))
+    }
+
     /// The bytes of it that are kept and not the title's: all it has committed once given
     /// back, the dropped levels' pages while it is live.
     fn kept_bytes(&self) -> u64 {
@@ -606,14 +614,19 @@ impl Model {
             Some((&start, r))
                 if ((at - start) as u64) < r.reserved
                     && r.state == State::Live
-                    && r.reads.is_empty()
-                    && !r.unread
-                    && !r.tainted =>
+                    && r.complete() =>
             {
                 r.stamp
             }
             _ => 0,
         }
+    }
+
+    /// Whether the range holding `at` holds every byte its level set needs
+    /// ([`Record::complete`]); None: no range there.
+    pub fn complete(&self, at: usize) -> Option<bool> {
+        let (&start, r) = self.records.range(..=at).next_back()?;
+        (((at - start) as u64) < r.reserved).then(|| r.complete())
     }
 
     /// The other ranges that hold levels of the content of the range at `at`, their bytes
@@ -632,7 +645,7 @@ impl Model {
             .filter(|&&other| other != at)
             .filter_map(|&other| {
                 let r = self.records.get(&other)?;
-                (r.state != State::Going && r.reads.is_empty() && !r.unread && !r.tainted && r.stamp != 0).then_some((r.first, other))
+                (r.state != State::Going && r.complete() && r.stamp != 0).then_some((r.first, other))
             })
             .collect();
         found.sort_unstable();
@@ -682,9 +695,14 @@ impl Model {
                             r.committed = need;
                         } else {
                             refused = true;
+                            r.tainted = true;
                         }
                     }
-                    r.valid = first;
+                    // The levels are not there when their pages could not be committed:
+                    // `valid` stays where it was and the range is not taken as whole.
+                    if !r.tainted {
+                        r.valid = first;
+                    }
                     r.unread = true;
                     r.stamp = 0;
                 }
@@ -745,6 +763,13 @@ impl Model {
             if len != 0 {
                 r.stamp = 0;
             }
+            if r.kind == Kind::InPlace && offset == 0 && len >= r.need(r.first) {
+                // A read of the whole level set from the start replaces every byte of it:
+                // what a failed read or a failed growth left tainted or unread is repaired
+                // once it lands (upstream larp-more-better 82a3657, #4020).
+                r.tainted = false;
+                r.valid = r.first;
+            }
             if len != 0 {
                 r.reads.push(Read { offset, len, landed: BTreeMap::new(), covered: 0, since_ms: now_ms });
                 pushed = true;
@@ -796,18 +821,30 @@ impl Model {
             return false;
         }
         let (from, to) = ((into - at) as u64, (into - at) as u64 + len as u64);
-        r.tainted |= !ok;
-        for read in &mut r.reads {
-            let (a, b) = (from.max(read.offset), to.min(read.offset + read.len));
-            if a < b {
-                read.covered += cover(&mut read.landed, a, b);
-            }
-        }
         let before = r.reads.len();
-        r.reads.retain(|read| read.covered < read.len);
+        if ok {
+            for read in &mut r.reads {
+                let (a, b) = (from.max(read.offset), to.min(read.offset + read.len));
+                if a < b {
+                    read.covered += cover(&mut read.landed, a, b);
+                }
+            }
+            r.reads.retain(|read| read.covered < read.len);
+        } else {
+            // A failed request's bytes never land: the reads it named are over, and what
+            // the range holds is not what its name says.
+            r.tainted = true;
+            r.reads.retain(|read| to <= read.offset || from >= read.offset + read.len);
+        }
         let ended = (before - r.reads.len()) as u64;
-        // Its bytes changed; they hold still once nothing more is to land.
-        r.stamp = if r.reads.is_empty() { serial } else { 0 };
+        // Its bytes changed; they hold still once nothing more is to land and the level
+        // set is all there.
+        if r.complete() {
+            r.valid = r.first;
+            r.stamp = serial;
+        } else {
+            r.stamp = 0;
+        }
         let gone = r.state == State::Going && r.reads.is_empty();
         self.open -= ended;
         if gone {
@@ -831,7 +868,7 @@ impl Model {
             self.premise(Premise::Unlanded, || format!("the range at {at:#x} was given back with reads still to land: freed when they have"));
             return;
         }
-        let kept_as = r.content.filter(|_| !r.tainted && !r.unread && self.budget != 0).map(|c| name(c, r.kind, r.first));
+        let kept_as = r.content.filter(|_| r.complete() && self.budget != 0).map(|c| name(c, r.kind, r.first));
         let Some(kept_as) = kept_as else {
             self.counts.freed += 1;
             return self.free(at, memory);
@@ -1180,6 +1217,12 @@ pub fn stamp(at: usize) -> u64 {
     peek(|m| m.stamp(at)).unwrap_or(0)
 }
 
+/// [`Model::complete`]: whether the range at `at` holds every byte its level set needs.
+/// None: no range there, or the model's lock is held.
+pub fn complete(at: usize) -> Option<bool> {
+    peek(|m| m.complete(at)).flatten()
+}
+
 /// [`Model::siblings`].
 pub fn siblings(at: usize) -> Vec<usize> {
     peek(|m| m.siblings(at)).unwrap_or_default()
@@ -1270,6 +1313,7 @@ mod tests {
         reserved: Mutex<BTreeMap<usize, usize>>,
         committed: Mutex<BTreeMap<usize, usize>>,
         refuse: Mutex<bool>,
+        refuse_commit: Mutex<bool>,
     }
 
     impl Fake {
@@ -1294,6 +1338,9 @@ mod tests {
             at
         }
         fn commit(&self, at: usize, len: usize) -> bool {
+            if *self.refuse_commit.lock().unwrap() {
+                return false;
+            }
             let reserved = self.reserved.lock().unwrap();
             let (&start, &size) = reserved.range(..=at).next_back().expect("a reservation");
             assert!(at + len <= start + size - BLOCK as usize, "the last block is never committed");
@@ -1635,6 +1682,106 @@ mod tests {
         // The first kept range was dropped: asked again, it is new memory.
         let again = m.hand_out(&ranges[0].1, &memory);
         assert!(m.wants_reads(again));
+    }
+
+    #[test]
+    fn a_failed_read_taints_the_range_and_ends_its_read() {
+        let memory = Fake::default();
+        let mut m = Model::new(1 << 30);
+        let at = m.hand_out(&whole(2, 0x2_8000), &memory);
+        assert_eq!(m.complete(at), Some(false), "nothing read into it yet");
+        assert_eq!(m.complete(0x1234), None);
+        assert_eq!(m.read_into(at, 0, 0x2_8000, 0, &memory), Some(at));
+        m.issued(at);
+        assert_eq!(m.complete(at), Some(false), "a read is open");
+        assert!(m.landed(at, 0x1_0000, true, &memory));
+        assert_eq!(m.complete(at), Some(false), "half of it landed");
+        assert!(m.landed(at + 0x1_0000, 0x1_8000, false, &memory));
+        assert_eq!(m.complete(at), Some(false));
+        assert_eq!(m.stamp(at), 0);
+        assert!(!m.reads_pending(at, 1), "the failed request ended the read");
+        // A tainted range is no sibling to show in its place.
+        let other = m.hand_out(&whole(1, 0x8_0000), &memory);
+        fill(&mut m, other, 0x8_0000, &memory);
+        assert!(m.siblings(other).is_empty());
+        // Nor is it kept: given back, it is freed.
+        m.release(at, &memory);
+        assert!(!m.is_range(at));
+        assert_eq!((memory.live(), m.held().0), (1, 0));
+    }
+
+    #[test]
+    fn a_full_in_place_read_repairs_an_incomplete_range() {
+        let memory = Fake::default();
+        let mut m = Model::new(1 << 30);
+        let at = m.hand_out(&in_place(1), &memory);
+        fill(&mut m, at, 0x6_0000, &memory);
+        assert_eq!(m.complete(at), Some(true));
+        let stamp = m.stamp(at);
+        assert!(stamp != 0);
+        // A failed read taints it.
+        assert_eq!(m.read_into(at, 0, 0x1000, 0, &memory), Some(at));
+        assert!(m.landed(at, 0x1000, false, &memory));
+        assert_eq!(m.complete(at), Some(false));
+        assert_eq!(m.stamp(at), 0);
+        // A full read of the level set from offset 0 repairs it once it lands.
+        assert_eq!(m.read_into(at, 0, 0x6_0000, 0, &memory), Some(at));
+        assert_eq!(m.complete(at), Some(false), "the repair read is still open");
+        m.issued(at);
+        assert!(m.landed(at, 0x6_0000, true, &memory));
+        assert_eq!(m.complete(at), Some(true));
+        assert!(m.stamp(at) != 0 && m.stamp(at) != stamp);
+        // A partial read repairs nothing.
+        assert_eq!(m.read_into(at, 0, 0x1000, 0, &memory), Some(at));
+        assert!(m.landed(at, 0x1000, false, &memory));
+        assert_eq!(m.read_into(at, 0x1000, 0x1000, 0, &memory), Some(at + 0x1000));
+        m.issued(at);
+        assert!(m.landed(at + 0x1000, 0x1000, true, &memory));
+        assert_eq!(m.complete(at), Some(false), "a partial read repairs nothing");
+    }
+
+    #[test]
+    fn a_growth_whose_commit_failed_is_not_taken_as_whole() {
+        let memory = Fake::default();
+        let mut m = Model::new(1 << 30);
+        let at = m.hand_out(&in_place(2), &memory);
+        fill(&mut m, at, 0x2_0000, &memory);
+        assert_eq!(m.complete(at), Some(true));
+        *memory.refuse_commit.lock().unwrap() = true;
+        m.set_levels(at, 1, &memory);
+        assert!(m.wants_reads(at));
+        assert_eq!(m.complete(at), Some(false));
+        assert_eq!(m.stamp(at), 0);
+        assert_eq!(memory.committed_of(at), 0x2_0000, "nothing more was committed");
+        assert_eq!(m.counts().premises, 1);
+        *memory.refuse_commit.lock().unwrap() = false;
+        // A full read of the level set repairs it.
+        assert_eq!(m.read_into(at, 0, 0x6_0000, 0, &memory), Some(at));
+        m.issued(at);
+        assert!(m.landed(at, 0x6_0000, true, &memory));
+        assert_eq!(m.complete(at), Some(true));
+        assert!(m.stamp(at) != 0);
+    }
+
+    #[test]
+    fn a_growth_read_not_landed_is_not_complete() {
+        let memory = Fake::default();
+        let mut m = Model::new(1 << 30);
+        let at = m.hand_out(&in_place(2), &memory);
+        fill(&mut m, at, 0x2_0000, &memory);
+        m.set_levels(at, 1, &memory);
+        assert!(m.wants_reads(at));
+        assert_eq!(memory.committed_of(at), 0x6_0000);
+        assert_eq!(m.complete(at), Some(false), "the new levels are not read yet");
+        // The growth read: from the start of the new levels to the end of the set.
+        let start = 0x2_0000;
+        assert_eq!(m.read_into(at, start, 0x6_0000 - start, 0, &memory), Some(at + start as usize));
+        m.issued(at);
+        assert_eq!(m.complete(at), Some(false), "the growth read is open");
+        assert_eq!(m.stamp(at), 0);
+        assert!(m.landed(at + start as usize, (0x6_0000 - start) as usize, true, &memory));
+        assert_eq!(m.complete(at), Some(true));
+        assert!(m.stamp(at) != 0);
     }
 
     #[test]

@@ -178,6 +178,29 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// A callable address that runs the original function at `entry`: its
+/// `prologue` bytes, then a jump to `entry + prologue.len()`. For a routine
+/// that replaces the entry ([`replace_entries`]) and calls the original when
+/// it must not skip it.
+///
+/// # Safety
+/// `entry` is mapped title code whose first bytes are `prologue` (whole
+/// instructions, position independent, at least 5 bytes).
+pub unsafe fn original_trampoline(entry: usize, prologue: &[u8]) -> Result<usize> {
+    if prologue.len() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let mut code = prologue.to_vec();
+    code.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    code.extend(((entry + prologue.len()) as u64).to_le_bytes());
+    place(entry, &code)
+}
+
 /// Replaces title functions whole (JustCity, `darner_hle::larpmips`; after larp's
 /// `larp_loader::replace`, GPL-3.0-or-later): each entry, whose first bytes must be its
 /// prologue (whole instructions, at least 5 bytes), becomes a jump to its routine, which has
@@ -403,5 +426,21 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    #[test]
+    fn a_trampoline_runs_the_prologue_and_the_rest_of_the_function() {
+        // lea rax, [rdx + rcx - 1]; ret
+        let prologue = [0x48, 0x8D, 0x44, 0x0A, 0xFF];
+        let mut code = prologue.to_vec();
+        code.push(0xC3);
+        let near = in_place_of as *const () as usize;
+        let entry = code_page(near, &code);
+        // SAFETY: our page, not running.
+        let trampoline = unsafe { original_trampoline(entry, &prologue) }.unwrap();
+        let f: extern "C" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(trampoline) };
+        assert_eq!(f(0x1000, 0x20), 0x101f);
+        // SAFETY: our page, not running.
+        assert!(unsafe { original_trampoline(entry, &[0x48, 0x8D, 0x44, 0x0A, 0xFE]) }.is_err());
     }
 }

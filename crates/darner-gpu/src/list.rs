@@ -124,7 +124,7 @@ struct List {
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::sync::Mutex<Box<crate::draw::State>>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     #[cfg(windows)]
@@ -297,6 +297,18 @@ pub(crate) fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Whether title memory `[address, address + len)` is followed by the write
+/// watch or has a host copy in the shadow (`crate::watch`, `crate::shadow`):
+/// what the title's cache write-back loop is skipped for (`apps/darner`
+/// `clwb_hook`). Exported by symbol because `darner` does not depend on
+/// `darner-gpu` directly.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn darner_title_range_followed(address: usize, len: usize) -> bool {
+    let len = len.max(1);
+    crate::watch::guards_any(address, len) || crate::shadow::peek(address as u64, len as u64).is_some()
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
@@ -305,7 +317,34 @@ pub(crate) fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList
 pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    /// Boxed: a submission takes it, and the bound views and roots it holds
+    /// inline are kilobytes that would be copied at every hand-over.
+    _state: Box<crate::draw::State>,
+}
+
+/// The most spare draw states kept for the next lists ([`spare_state`]).
+const SPARE_STATES_MOST: usize = 128;
+
+/// Draw states of lists whose submission has run, cleared for the next
+/// recording. At most [`SPARE_STATES_MOST`] of them.
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
+
+/// A cleared draw state ([`SPARE_STATES`]), or a new one.
+fn spare_state() -> Box<crate::draw::State> {
+    SPARE_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default()
+}
+
+/// Clears `state` and keeps it for the next list, up to [`SPARE_STATES_MOST`].
+fn keep_spare_state(mut state: Box<crate::draw::State>) {
+    state.clear();
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.len() < SPARE_STATES_MOST {
+        spare.push(state);
+    }
 }
 
 #[cfg(windows)]
@@ -481,8 +520,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
-        drop(_state);
         drop(_uploads);
+        keep_spare_state(_state);
         if !ran.contains(&i) {
             continue;
         }
@@ -656,7 +695,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::replace(
+            &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
+            spare_state(),
+        );
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -666,7 +708,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: Default::default(),
+                        _state: spare_state(),
                     },
                 )
             })
@@ -736,8 +778,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             host.close_if_left_open();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                spare_state(),
+            );
             (host, uploads, state)
         };
         let place = taken.len();
@@ -864,7 +908,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         }),
         #[cfg(windows)]
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = spare_state();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -5303,6 +5347,25 @@ mod tests {
         for table in [&THIN_FUNCTIONS, &NEWER_THIN_FUNCTIONS] {
             assert_eq!(table.0[0x58 / 8], thin::clear_state as *const ());
         }
+    }
+
+    #[test]
+    fn a_spare_draw_state_moves_by_pointer() {
+        let mut state = spare_state();
+        let before = &raw const *state;
+        let moved = std::mem::replace(&mut state, spare_state());
+        assert!(std::ptr::eq(before, &raw const *moved));
+        assert_eq!(size_of_val(&moved), size_of::<usize>());
+        assert!(size_of::<crate::draw::State>() > 1024);
+        keep_spare_state(moved);
+        keep_spare_state(state);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unfollowed_range_is_not_skipped() {
+        assert!(!darner_title_range_followed(0x7fff_0000_0000, 0x100));
+        assert!(!darner_title_range_followed(0x7fff_0000_0000, 0));
     }
 }
 

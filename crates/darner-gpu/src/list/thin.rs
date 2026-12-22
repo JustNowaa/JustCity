@@ -28,8 +28,9 @@
 //! not run any further.
 
 use super::*;
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
@@ -102,6 +103,11 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// Any command whose translation could be observed outside this list.
+    has_work: bool,
+    /// A chunk was handed over (or translated here): a state-only prefix can
+    /// already have a list of ours behind it.
+    handed_any: bool,
     closed: bool,
     submitted: bool,
     /// Calls are translated here, at the call ([`in_order`]).
@@ -125,13 +131,17 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
-        self.words.clear();
+        let words = std::mem::take(&mut self.words);
+        give_back(vec![words]);
         self.last = None;
     }
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
+        if self.words.capacity() == 0 {
+            self.words = words_pool().try_pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        }
         let recording = Arc::new(Recording::new(kind));
         {
             let mut live = held(&LIVE);
@@ -141,6 +151,8 @@ impl Front {
             live.push(Arc::downgrade(&recording));
         }
         self.recording = Some(recording);
+        self.has_work = false;
+        self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.here = false;
@@ -191,6 +203,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         if coalesce() && repeats(&self.words, self.last, op, args) {
             REPEATS.fetch_add(1, Relaxed);
             return;
@@ -210,6 +223,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         let at = self.words.len();
         self.last = None;
         self.words.push(0);
@@ -236,51 +250,256 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
-        let words = std::mem::replace(&mut self.words, fresh);
+        let words = if self.closed {
+            std::mem::take(&mut self.words)
+        } else {
+            self.handed_any = true;
+            let fresh = words_pool().try_pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+            std::mem::replace(&mut self.words, fresh)
+        };
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
+        let len = words.len() as u64;
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
             inner.handed += 1;
+            recording.handed_words.fetch_add(len, Relaxed);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            {
+            let wake = {
                 let mut ready = held(&READY);
-                ready.push_back(recording.clone());
+                if recording.asked.load(Acquire) {
+                    ready.queue.push_front(recording.clone());
+                } else {
+                    ready.queue.push_back(recording.clone());
+                }
                 crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
-            }
-            WORK.notify_one();
+                if recording.asked.load(Acquire) || background_room() {
+                    usize::from(ready.idle > 0)
+                } else {
+                    0
+                }
+            };
+            wake_on(&WORK, wake);
         }
+        observe_shed();
     }
 
     fn close(&mut self) {
         if self.closed {
             return;
         }
-        self.put(CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        let Some(recording) = &self.recording else { return };
+        // A list that only set state (and drew or copied nothing) is not
+        // translated: no worker, no list of ours, no chunk. RESET can emit a
+        // timestamp before the first title call, so decide before appending
+        // CLOSE, which could itself fill the chunk.
+        if !self.has_work
+            && !self.handed_any
+            && !self.here
+            && !timeline_on()
+            && !repeat_on()
+            && recording.back().is_null()
+        {
+            recording.mark_empty_done();
+            self.last = None;
+            let words = std::mem::take(&mut self.words);
+            give_back(vec![words]);
+            EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+            return;
+        }
+        self.words.push(CLOSE);
+        if self.here {
+            self.run_here();
+        } else {
+            self.hand_over();
+        }
     }
 }
 
-/// Streams' memory to use again.
-static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
-/// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Streams' memory to use again: a bounded MPMC ring of chunks, no lock
+/// (`DARNER_THIN` workers hand chunks over and give them back on several
+/// threads). A chunk that does not fit is dropped; a worker that finds the
+/// ring empty makes one.
+const POOL_CAP: usize = 1024;
+const POOL_MASK: usize = POOL_CAP - 1;
+
+#[repr(align(64))]
+struct PoolCell {
+    seq: AtomicU64,
+    value: UnsafeCell<std::mem::MaybeUninit<Vec<u64>>>,
+}
+
+// SAFETY: the ring hands a chunk from one thread to another with Acquire/
+// Release on `seq`; a slot is written or read by one thread at a time.
+unsafe impl Sync for ChunkPool {}
+
+#[repr(align(64))]
+struct Padded<T>(T);
+
+struct ChunkPool {
+    enqueue: Padded<AtomicU64>,
+    dequeue: Padded<AtomicU64>,
+    cells: Box<[PoolCell]>,
+}
+
+impl ChunkPool {
+    fn new() -> Self {
+        let cells = (0..POOL_CAP)
+            .map(|i| PoolCell {
+                seq: AtomicU64::new(i as u64),
+                value: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+            })
+            .collect();
+        Self {
+            enqueue: Padded(AtomicU64::new(0)),
+            dequeue: Padded(AtomicU64::new(0)),
+            cells,
+        }
+    }
+
+    /// Puts `chunk` in the ring, or gives it back if the ring is full.
+    fn try_push(&self, chunk: Vec<u64>) -> Result<(), Vec<u64>> {
+        let mut pos = self.enqueue.0.load(Relaxed);
+        loop {
+            let cell = &self.cells[(pos as usize) & POOL_MASK];
+            let seq = cell.seq.load(Acquire);
+            let dif = seq.wrapping_sub(pos) as i64;
+            if dif == 0 {
+                if self
+                    .enqueue
+                    .0
+                    .compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed)
+                    .is_ok()
+                {
+                    // SAFETY: the slot is ours between the enqueue and the
+                    // release store of `seq`; no other thread reads it.
+                    unsafe { cell.value.get().write(std::mem::MaybeUninit::new(chunk)) };
+                    cell.seq.store(pos.wrapping_add(1), Release);
+                    return Ok(());
+                }
+            } else if dif < 0 {
+                return Err(chunk);
+            } else {
+                std::hint::spin_loop();
+                pos = self.enqueue.0.load(Relaxed);
+            }
+        }
+    }
+
+    /// Takes a chunk from the ring, if there is one.
+    fn try_pop(&self) -> Option<Vec<u64>> {
+        let mut pos = self.dequeue.0.load(Relaxed);
+        loop {
+            let cell = &self.cells[(pos as usize) & POOL_MASK];
+            let seq = cell.seq.load(Acquire);
+            let dif = seq.wrapping_sub(pos.wrapping_add(1)) as i64;
+            if dif == 0 {
+                if self
+                    .dequeue
+                    .0
+                    .compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed)
+                    .is_ok()
+                {
+                    // SAFETY: the slot is ours between the dequeue and the
+                    // release store of `seq`; the pusher wrote it before its
+                    // release store of `seq` that we read.
+                    let value = unsafe { cell.value.get().read().assume_init() };
+                    cell.seq.store(pos.wrapping_add(POOL_CAP as u64), Release);
+                    return Some(value);
+                }
+            } else if dif < 0 {
+                return None;
+            } else {
+                std::hint::spin_loop();
+                pos = self.dequeue.0.load(Relaxed);
+            }
+        }
+    }
+}
+
+static WORDS: OnceLock<ChunkPool> = OnceLock::new();
+
+fn words_pool() -> &'static ChunkPool {
+    WORDS.get_or_init(ChunkPool::new)
+}
+
+/// Recordings with words to translate, and the workers sleeping on them.
+struct Ready {
+    queue: VecDeque<Arc<Recording>>,
+    /// Workers sleeping on [`WORK`].
+    idle: usize,
+    early_large: EarlyLarge,
+}
+
+impl Ready {
+    const fn new() -> Self {
+        Self { queue: VecDeque::new(), idle: 0, early_large: EarlyLarge::Off }
+    }
+
+    /// Takes the next recording: the oldest, or with `DARNER_THIN_EARLY_LARGE=1`
+    /// a large speculative list ahead of a small front one, alternating with
+    /// the oldest so neither starves.
+    fn pick(&mut self, by_size: bool) -> Option<Arc<Recording>> {
+        if !by_size || self.early_large == EarlyLarge::Off {
+            return self.queue.pop_front();
+        }
+        if self.early_large == EarlyLarge::Front || self.queue.len() < 2 {
+            self.early_large = EarlyLarge::Scan;
+            return self.queue.pop_front();
+        }
+        let mut best = 0;
+        let mut front = 0;
+        let mut largest = 0;
+        for (i, r) in self.queue.iter().take(8).enumerate() {
+            if r.asked.load(Acquire) {
+                return self.queue.pop_front();
+            }
+            let words = r.remaining_work();
+            if i == 0 {
+                front = words;
+            } else if words >= 1536 && words / 2 >= front && words > largest && !r.abandoned.load(Acquire) {
+                best = i;
+                largest = words;
+            }
+        }
+        if best == 0 {
+            return self.queue.pop_front();
+        }
+        self.early_large = EarlyLarge::Front;
+        self.queue.remove(best)
+    }
+}
+
+/// Shared by all workers, so even concurrent picks alternate under READY.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EarlyLarge {
+    Off,
+    Scan,
+    Front,
+}
+
+static READY: Mutex<Ready> = Mutex::new(Ready::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Workers started, and those at work on a recording.
+static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static THREADS: AtomicUsize = AtomicUsize::new(0);
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
 /// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Lists closed with only state calls, left out of translation ([`Front::close`]).
+static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -298,6 +517,12 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// A thread waits for it, or its submission named it: its translation is
+    /// asked for, not speculative.
+    asked: AtomicBool,
+    /// Words handed over, and of them translated (for [`Recording::remaining_work`]).
+    handed_words: AtomicU64,
+    translated_words: AtomicU64,
 }
 
 #[derive(Default)]
@@ -331,6 +556,9 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+            handed_words: AtomicU64::new(0),
+            translated_words: AtomicU64::new(0),
         }
     }
 
@@ -338,8 +566,33 @@ impl Recording {
         self.done.load(Acquire)
     }
 
+    /// A thread waits for it: it is asked for, so its translation is no
+    /// longer speculative. Promotes it to the front of the queue and wakes a
+    /// worker.
+    fn ask(&self) {
+        if self.asked.swap(true, AcqRel) {
+            return;
+        }
+        let wake = {
+            let mut ready = held(&READY);
+            if let Some(at) = ready.queue.iter().position(|r| std::ptr::eq(Arc::as_ptr(r), self)) {
+                if at != 0
+                    && let Some(r) = ready.queue.remove(at)
+                {
+                    ready.queue.push_front(r);
+                }
+            }
+            usize::from(ready.idle > 0 && !ready.queue.is_empty())
+        };
+        wake_on(&WORK, wake);
+        observe_shed();
+    }
+
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        if !self.done() {
+            self.ask();
+        }
         let mut inner = held(&self.inner);
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -351,8 +604,25 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Words handed over and not translated yet.
+    fn remaining_work(&self) -> u64 {
+        self.handed_words.load(Acquire).saturating_sub(self.translated_words.load(Acquire))
+    }
+
+    /// No chunk escaped the front: the list is closed and done, with no list
+    /// of ours behind it (a null back, left out of [`submitted`]).
+    fn mark_empty_done(&self) {
+        let mut inner = held(&self.inner);
+        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        inner.closed = true;
+        self.done.store(true, Release);
+        self.moved.notify_all();
+    }
+
+    /// Translates what there is, while `keep_going` says a worker may go on
+    /// with a recording nothing asks for; stops at a chunk boundary and puts
+    /// the recording back at the front of the queue when it may not.
+    fn run_until(self: &Arc<Self>, keep_going: impl Fn() -> bool) {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
@@ -367,13 +637,41 @@ impl Recording {
             };
             let closed = self.translate_on(back, &chunk);
             self.translated(chunk, closed, true);
+            if closed {
+                return;
+            }
+            if !keep_going() {
+                let mut inner = held(&self.inner);
+                if inner.chunks.is_empty() {
+                    inner.scheduled = false;
+                    return;
+                }
+                let mut ready = held(&READY);
+                ready.queue.push_front(self.clone());
+                let wake = usize::from(ready.idle > 0);
+                drop(ready);
+                drop(inner);
+                wake_on(&WORK, wake);
+                return;
+            }
         }
+    }
+
+    /// Translates what there is (tests).
+    #[cfg(test)]
+    fn run(self: &Arc<Self>) {
+        self.run_until(|| true);
     }
 
     /// Waits until all that was handed over of it by now is translated.
     fn caught_up(&self) {
         let mut inner = held(&self.inner);
         let target = inner.handed;
+        if inner.translated < target {
+            drop(inner);
+            self.ask();
+            inner = held(&self.inner);
+        }
         inner.waiters += 1;
         while inner.translated < target {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -400,7 +698,32 @@ impl Recording {
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        let (calls, closed) = if state_only_close(stream) {
+            // A final chunk with only state: nothing reads it, so only RESET
+            // and CLOSE are applied (the back list is reset and closed as the
+            // stream says, without walking its state calls).
+            let mut closed = false;
+            let mut i = 0;
+            while i < stream.len() {
+                let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+                let w = &stream[i + 1..i + 1 + len];
+                i += 1 + len;
+                match op {
+                    RESET => {
+                        let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                        super::reset(back, allocator, w[0] as This);
+                    }
+                    CLOSE => {
+                        super::close(back);
+                        closed = true;
+                    }
+                    _ => {}
+                }
+            }
+            (0, closed)
+        } else {
+            translate(back, stream, || self.abandoned.load(Acquire))
+        };
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         span.end();
@@ -416,10 +739,12 @@ impl Recording {
 
     /// A stream is translated (`handed`: one that was handed over).
     fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool) {
+        let len = chunk.len() as u64;
         let mut inner = held(&self.inner);
         inner.kept.push(chunk);
         if handed {
             inner.translated += 1;
+            self.translated_words.fetch_add(len, Relaxed);
             if inner.waiters > 0 {
                 self.moved.notify_all();
             }
@@ -464,11 +789,14 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
+    if streams.iter().all(|s| s.capacity() == 0) {
+        return;
+    }
+    let pool = words_pool();
     for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+        if s.capacity() != 0 && s.capacity() <= 16 * CHUNK {
             s.clear();
-            words.push(s);
+            let _ = pool.try_push(s);
         }
     }
 }
@@ -492,35 +820,313 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// `DARNER_THIN_BACKGROUND_MAX` (unset or 0: off): the most workers at work
+/// while one of them begins, or goes on with, a recording nothing asks for
+/// yet. Every worker is started and stays there for what is asked for.
+fn background_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("DARNER_THIN_BACKGROUND_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// The workers at work above which speculative translation neither begins
+/// nor goes on: the live workers, less the slots the shed withholds, capped
+/// by `DARNER_THIN_BACKGROUND_MAX`. `usize::MAX` when neither is on.
+fn background_limit() -> usize {
+    let max = background_max();
+    let shed = adaptive_shed().map_or(0, AdaptiveShed::slots);
+    if max == 0 && shed == 0 {
+        return usize::MAX;
+    }
+    let live = LIVE_WORKERS.load(Acquire);
+    let threads = THREADS.load(Acquire);
+    let available = threads.min(live).min(live.saturating_sub(shed).max(1));
+    if max == 0 { available } else { available.min(max) }
+}
+
+/// Whether a worker may take a recording nothing asks for now.
+fn background_room() -> bool {
+    let limit = background_limit();
+    limit == usize::MAX || ACTIVE_WORKERS.load(Acquire) < limit
+}
+
+/// Whether a recording in [`READY`] is asked for (a waiting submission or a
+/// thread waits for it).
+fn asked_ready() -> bool {
+    held(&READY).queue.iter().any(|r| r.asked.load(Acquire))
+}
+
+/// `DARNER_THIN_EARLY_LARGE=1`: a large speculative list ahead of a small
+/// front one, alternating with the oldest (off by default).
+fn early_large() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_THIN_EARLY_LARGE").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_THIN_SHED=1`: hold back speculative translators in two steps
+/// while the line has work waiting or the queue is backed up (off by
+/// default).
+fn adaptive_shed() -> Option<&'static AdaptiveShed> {
+    static SHED: OnceLock<Option<AdaptiveShed>> = OnceLock::new();
+    SHED.get_or_init(|| {
+        let on = std::env::var_os("DARNER_THIN_SHED").is_some_and(|v| v == "1");
+        on.then(AdaptiveShed::default)
+    })
+    .as_ref()
+}
+
+/// Two steps of withheld speculative slots, with hysteresis: one after
+/// [`Self::FIRST_MS`] of pressure, another after [`Self::SECOND_MS`], and one
+/// given back per [`Self::RECOVER_MS`] of calm.
+#[derive(Default)]
+struct AdaptiveShed {
+    /// Low two bits: slots withheld, bit 2: rising, upper bits: next step in
+    /// milliseconds.
+    state: AtomicU64,
+    recovered: AtomicBool,
+    steps: [AtomicU64; 2],
+}
+
+impl AdaptiveShed {
+    const FIRST_MS: u64 = 8;
+    const SECOND_MS: u64 = 24;
+    const RECOVER_MS: u64 = 50;
+    const RISING: u64 = 4;
+
+    fn slots(&self) -> usize {
+        (self.state.load(Acquire) & 3) as usize
+    }
+
+    fn observe(&self) {
+        if self.state.load(Acquire) == 0 && !shed_busy() {
+            return;
+        }
+        self.sample_with(shed_busy, || crate::host::now_ms());
+    }
+
+    fn sample_with(&self, mut busy: impl FnMut() -> bool, mut clock: impl FnMut() -> u64) {
+        let mut old = self.state.load(Acquire);
+        loop {
+            let now = clock();
+            let is_busy = busy();
+            let slots = old & 3;
+            let rising = old & Self::RISING != 0;
+            let deadline = old >> 3;
+            let next = if is_busy != rising {
+                slots
+            } else if deadline == 0 || now < deadline {
+                return;
+            } else if is_busy {
+                slots + 1
+            } else {
+                slots - 1
+            };
+            let new = match (is_busy, next) {
+                (false, 0) => 0,
+                (false, _) => ((now + Self::RECOVER_MS) << 3) | next,
+                (true, 0) => ((now + Self::FIRST_MS) << 3) | Self::RISING,
+                (true, 1) => ((now + Self::SECOND_MS) << 3) | Self::RISING | 1,
+                (true, _) => Self::RISING | 2,
+            };
+            match self.state.compare_exchange_weak(old, new, AcqRel, Acquire) {
+                Ok(_) => {
+                    if next < slots {
+                        self.recovered.store(true, Release);
+                    } else if next > slots {
+                        self.steps[slots as usize].fetch_add(1, Relaxed);
+                    }
+                    return;
+                }
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
+    fn wake_recovered(&self, wake: impl FnOnce()) {
+        if self.recovered.load(Acquire) && self.recovered.swap(false, AcqRel) {
+            wake();
+        }
+    }
+}
+
+/// Whether the line has work waiting or the queue is backed up: the pressure
+/// the shed reacts to. JustCity has no streaming read age or mip detile
+/// markers, so this uses the line's queued submissions and the queue's depth.
+fn shed_busy() -> bool {
+    crate::queue::queued() > 0 || held(&READY).queue.len() >= 4
+}
+
+fn observe_shed() {
+    if let Some(shed) = adaptive_shed() {
+        shed.observe();
+        shed.wake_recovered(|| {
+            let wake = {
+                let ready = held(&READY);
+                ready.idle.min(ready.queue.len())
+            };
+            wake_on(&WORK, wake);
+        });
+    }
+}
+
+fn wake_on(work: &Condvar, wake: usize) {
+    if wake > 1 {
+        work.notify_all();
+    } else if wake == 1 {
+        work.notify_one();
+    }
+}
+
+/// Marks `recordings` asked for and puts them ahead of the speculative ones
+/// in [`READY`], waking a worker for each.
+fn ask_many(recordings: &[Arc<Recording>]) {
+    if recordings.is_empty() {
+        return;
+    }
+    let mut fresh = false;
+    for r in recordings {
+        fresh |= !r.asked.swap(true, AcqRel);
+    }
+    if !fresh {
+        return;
+    }
+    let wake = {
+        let mut ready = held(&READY);
+        let mut asked = VecDeque::new();
+        let mut rest = VecDeque::with_capacity(ready.queue.len());
+        for r in ready.queue.drain(..) {
+            if r.asked.load(Acquire) {
+                asked.push_back(r);
+            } else {
+                rest.push_back(r);
+            }
+        }
+        let n = asked.len();
+        asked.extend(rest);
+        ready.queue = asked;
+        n.min(ready.idle)
+    };
+    wake_on(&WORK, wake);
+    observe_shed();
+}
+
+/// Turns off the thread's power throttling (EcoQoS) so a translating worker
+/// is not held at a lower clock: `SetThreadInformation(ThreadPowerThrottling)`
+/// with `EXECUTION_SPEED` cleared. A no-op where the call is not available.
+fn disable_thread_power_throttling() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: a plain query of the current thread with a valid state.
+    unsafe {
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+fn timeline_on() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        crate::timeline::on()
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        false
+    }
+}
+
+fn repeat_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        repeat::on()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
+}
+
 fn start() {
-    // Cap default workers at half the logical processors (2..=8) so 8-vCPU
-    // machines are not oversubscribed while 16+-vCPU rigs keep 8 workers.
+    // Default workers: min(4, max(2, logical / 4)) so 16-thread machines keep
+    // four translators and the title's own threads the rest.
     let default_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 8))
-        .unwrap_or(4);
+        .map(|n| (n.get() / 4).clamp(2, 4))
+        .unwrap_or(2);
     let threads = std::env::var("DARNER_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default_threads)
         .clamp(1, 32);
+    THREADS.store(threads, Release);
+    if early_large() {
+        held(&READY).early_large = EarlyLarge::Scan;
+    }
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("darner-list");
             crate::queue::no_drain_here();
+            disable_thread_power_throttling();
+            LIVE_WORKERS.fetch_add(1, AcqRel);
             loop {
+                observe_shed();
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                        if let Some(at) = ready.queue.iter().position(|r| r.asked.load(Acquire)) {
+                            break ready.queue.remove(at).unwrap();
                         }
+                        if !ready.queue.is_empty() && background_room() {
+                            break ready.pick(early_large()).unwrap();
+                        }
+                        ready.idle += 1;
+                        let timed = background_max() != 0 || adaptive_shed().is_some_and(|s| s.slots() != 0);
+                        if timed {
+                            let (guard, _) = WORK
+                                .wait_timeout(ready, std::time::Duration::from_millis(20))
+                                .unwrap_or_else(|e| e.into_inner());
+                            ready = guard;
+                        } else {
+                            ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                        }
+                        ready.idle -= 1;
                     }
                 };
+                ACTIVE_WORKERS.fetch_add(1, AcqRel);
                 crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                let keep_going = || {
+                    observe_shed();
+                    recording.asked.load(Acquire)
+                        || (ACTIVE_WORKERS.load(Acquire) <= background_limit() && !asked_ready())
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run_until(keep_going))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                ACTIVE_WORKERS.fetch_sub(1, Release);
+                let wake = {
+                    let ready = held(&READY);
+                    if ready.idle == 0 || ready.queue.is_empty() {
+                        0
+                    } else if ready.queue.iter().any(|r| r.asked.load(Acquire)) || background_room() {
+                        1
+                    } else {
+                        0
+                    }
+                };
+                wake_on(&WORK, wake);
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("darner-list-{i}")).spawn(worker) {
@@ -530,11 +1136,11 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (DARNER_THIN=1)");
 }
 
-/// The recordings of submitted lists, in order (one that was not begun is left
-/// out).
+/// The recordings of submitted lists, in order (one that was not begun, or
+/// one left out as state-only, is left out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     let seq = crate::heap_twin::stamp();
-    lists
+    let recordings: Vec<Arc<Recording>> = lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
@@ -548,9 +1154,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             {
                 r.twin_seq.store(seq, std::sync::atomic::Ordering::SeqCst);
             }
-            recording
+            recording.filter(|r| !(r.done() && r.back().is_null()))
         })
-        .collect()
+        .collect();
+    ask_many(&recordings);
+    recordings.into()
 }
 
 /// For the frame-rate line.
@@ -558,9 +1166,10 @@ pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
     }
+    observe_shed();
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}",
+        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}; empty lists left out {:.1}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -570,7 +1179,8 @@ pub(crate) fn line(frames: f64) {
         s[4] * frames,
         s[5] / 1000.0,
         in_order(),
-        REPEATS.swap(0, Relaxed) as f64 / frames
+        REPEATS.swap(0, Relaxed) as f64 / frames,
+        EMPTY_LISTS_ELIDED.swap(0, Relaxed) as f64 / frames
     );
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
@@ -749,6 +1359,27 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+
+/// Calls that only set state on the list: a list of them alone draws and
+/// copies nothing, so it is not translated at all ([`Front::close`]).
+/// RESET's initial pipeline is just stored; SET_PIPELINE logs first use,
+/// TOPOLOGY can warn once, TABLE can populate persistent layouts and TARGETS
+/// can publish G-buffer bindings, so those and every unknown opcode are
+/// work. Barriers and waits are work too: they must not be lost.
+#[inline]
+const fn is_pure_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS
+    ) || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || (!cfg!(feature = "diagnostics")
+            && (op == Plain::STENCIL_REF as u64
+                || op == Plain::DEPTH_BOUNDS as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64))
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -1042,6 +1673,26 @@ impl Drop for Quiet {
     fn drop(&mut self) {
         super::QUIET.set(None);
     }
+}
+
+/// Whether `stream` holds only state calls, RESET and CLOSE, and closes the
+/// list: a final chunk with no work, whose state nothing reads.
+fn state_only_close(stream: &[u64]) -> bool {
+    let mut i = 0;
+    let mut close = false;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if i + 1 + len > stream.len() {
+            return false;
+        }
+        i += 1 + len;
+        if op == CLOSE {
+            close = true;
+        } else if op != RESET && !is_pure_state_op(op) {
+            return false;
+        }
+    }
+    close
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
@@ -1511,9 +2162,9 @@ mod tests {
                     let next = {
                         let ready = held(&READY);
                         let (mut ready, _) = WORK
-                            .wait_timeout_while(ready, std::time::Duration::from_millis(10), |r| r.is_empty())
+                            .wait_timeout_while(ready, std::time::Duration::from_millis(10), |r| r.queue.is_empty())
                             .unwrap_or_else(|e| e.into_inner());
-                        ready.pop_front()
+                        ready.queue.pop_front()
                     };
                     match next {
                         Some(r) => {
@@ -1691,5 +2342,219 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    fn call(op: u64, args: &[u64]) -> Vec<u64> {
+        let mut words = vec![op | (args.len() as u64) << 16];
+        words.extend_from_slice(args);
+        words
+    }
+
+    #[test]
+    fn the_chunk_pool_hands_buffers_back_in_order() {
+        let pool = ChunkPool::new();
+        let mut a = Vec::with_capacity(CHUNK + 256);
+        a.extend_from_slice(&[1, 2, 3]);
+        a.clear();
+        let b = Vec::with_capacity(CHUNK + 256);
+        pool.try_push(a).unwrap();
+        pool.try_push(b).unwrap();
+        let first = pool.try_pop().unwrap();
+        assert!(first.is_empty() && first.capacity() >= CHUNK);
+        let second = pool.try_pop().unwrap();
+        assert!(second.is_empty());
+        assert!(pool.try_pop().is_none());
+    }
+
+    #[test]
+    fn state_only_close_accepts_only_state_and_close() {
+        let viewports = call(VIEWPORTS, &[1, 0, 0, 0, 0, 0, 0]);
+        let mut reset = call(RESET, &[0]);
+        let close = call(CLOSE, &[]);
+        let mut stream = reset.clone();
+        stream.extend_from_slice(&viewports);
+        stream.extend_from_slice(&close);
+        assert!(state_only_close(&stream));
+        assert!(state_only_close(&close));
+        assert!(state_only_close(&call(CLOSE, &[])));
+        reset.extend_from_slice(&close);
+        assert!(state_only_close(&reset));
+        let mut constant = call(Plain::COMPUTE_CONSTANT as u64, &[0, 7, 0]);
+        constant.extend_from_slice(&close);
+        assert!(state_only_close(&constant));
+        for work in [
+            Plain::DRAW as u64,
+            Plain::DISPATCH as u64,
+            Plain::SET_PIPELINE as u64,
+            Plain::TOPOLOGY as u64,
+            Plain::GRAPHICS_TABLE as u64,
+            Plain::CLEAR_STATE as u64,
+            Plain::SAMPLE_MASK as u64,
+            Plain::BEGIN_QUERY as u64,
+            Plain::END_QUERY as u64,
+            Plain::RESOLVE_QUERIES as u64,
+            Plain::WRITE32 as u64,
+            Plain::WAIT_VALUE as u64,
+            Plain::SYNC as u64,
+            BARRIER,
+            BARRIER_GROUPS,
+            TARGETS,
+            CLEAR_RTV,
+            CLEAR_DSV,
+            COPY_TEXTURE,
+            UPLOAD,
+            EXTERNAL,
+        ] {
+            let mut s = call(work, &[0, 0, 0, 0, 0, 0, 0, 0]);
+            s.extend_from_slice(&close);
+            assert!(!state_only_close(&s), "op {work}");
+        }
+        assert!(!state_only_close(&viewports));
+        assert!(!state_only_close(&[CLOSE | (5 << 16)]));
+    }
+
+    #[test]
+    fn pure_state_ops_are_the_state_calls_only() {
+        for op in [
+            RESET,
+            CLOSE,
+            VIEWPORTS,
+            SCISSORS,
+            BLEND_FACTOR,
+            HEAPS,
+            COMPUTE_CONSTANTS,
+            GRAPHICS_CONSTANTS,
+            INDEX_BUFFER,
+            VERTEX_BUFFERS,
+            Plain::COMPUTE_CONSTANT as u64,
+            Plain::GRAPHICS_CONSTANT as u64,
+        ] {
+            assert!(is_pure_state_op(op), "op {op}");
+        }
+        for op in [
+            Plain::STENCIL_REF as u64,
+            Plain::DEPTH_BOUNDS as u64,
+            Plain::COMPUTE_VIEW as u64,
+            Plain::GRAPHICS_VIEW as u64,
+        ] {
+            assert_eq!(is_pure_state_op(op), !cfg!(feature = "diagnostics"), "op {op}");
+        }
+        for op in [
+            Plain::DRAW as u64,
+            Plain::DISPATCH as u64,
+            Plain::SET_PIPELINE as u64,
+            Plain::TOPOLOGY as u64,
+            Plain::GRAPHICS_TABLE as u64,
+            Plain::CLEAR_STATE as u64,
+            Plain::SAMPLE_MASK as u64,
+            Plain::BEGIN_QUERY as u64,
+            Plain::END_QUERY as u64,
+            Plain::RESOLVE_QUERIES as u64,
+            Plain::WRITE32 as u64,
+            Plain::WAIT_VALUE as u64,
+            Plain::SYNC as u64,
+            BARRIER,
+            BARRIER_GROUPS,
+            TARGETS,
+            CLEAR_RTV,
+            CLEAR_DSV,
+            COPY_TEXTURE,
+            UPLOAD,
+            EXTERNAL,
+        ] {
+            assert!(!is_pure_state_op(op), "op {op}");
+        }
+    }
+
+    #[test]
+    fn a_state_only_list_is_left_out_at_close() {
+        let before = EMPTY_LISTS_ELIDED.load(Relaxed);
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        f.put(VIEWPORTS, &[1]);
+        f.put(Plain::COMPUTE_CONSTANT as u64, &[0, 7, 0]);
+        let recording = f.recording.clone().unwrap();
+        f.close();
+        assert!(recording.done());
+        assert!(recording.back().is_null());
+        assert!(EMPTY_LISTS_ELIDED.load(Relaxed) > before);
+        assert_eq!(f.words.capacity(), 0);
+
+        let mut g = Front::default();
+        g.begin(0, std::ptr::null());
+        g.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        let recording = g.recording.clone().unwrap();
+        g.close();
+        assert!(!recording.done());
+        assert_eq!(held(&recording.inner).handed, 1);
+        held(&READY).queue.retain(|r| !Arc::ptr_eq(r, &recording));
+        recording.run();
+        assert!(recording.done());
+    }
+
+    fn backlog(words: u64) -> Arc<Recording> {
+        let r = Arc::new(Recording::new(0));
+        r.handed_words.store(words, Relaxed);
+        r
+    }
+
+    #[test]
+    fn early_large_picks_a_large_speculative_list_and_alternates() {
+        let jobs = [100, 100, 9000, 2000, 2000, 100, 100, 2500, 8000].map(backlog);
+        jobs[2].translated_words.store(8900, Relaxed);
+        let mut ready = Ready { queue: jobs.iter().cloned().collect(), idle: 0, early_large: EarlyLarge::Scan };
+        for i in [7, 0, 8, 1, 3, 2, 4, 5, 6] {
+            let picked = ready.pick(true).unwrap();
+            assert!(Arc::ptr_eq(&picked, &jobs[i]), "expected job {i}");
+        }
+        assert!(ready.queue.is_empty());
+        for (front, words, early) in [(1, 1535, false), (768, 1536, true), (900, 1799, false), (900, 1800, true)] {
+            let jobs = [backlog(front), backlog(words)];
+            let mut ready = Ready { queue: jobs.iter().cloned().collect(), idle: 0, early_large: EarlyLarge::Scan };
+            let picked = ready.pick(true).unwrap();
+            assert!(Arc::ptr_eq(&picked, &jobs[usize::from(early)]), "{front} vs {words}");
+        }
+        let jobs = [backlog(100), backlog(8000)];
+        let mut ready = Ready { queue: jobs.iter().cloned().collect(), idle: 0, early_large: EarlyLarge::Off };
+        assert!(Arc::ptr_eq(&ready.pick(true).unwrap(), &jobs[0]));
+    }
+
+    #[test]
+    fn adaptive_shed_withholds_and_recovers_one_slot_at_a_time() {
+        let shed = AdaptiveShed::default();
+        let busy = Cell::new(true);
+        let now = Cell::new(0u64);
+        let check = |ms: u64, slots: usize| {
+            now.set(ms);
+            shed.sample_with(|| busy.get(), || now.get());
+            assert_eq!(shed.slots(), slots, "at {ms}");
+        };
+        check(0, 0);
+        check(7, 0);
+        busy.set(false);
+        check(8, 0);
+        busy.set(true);
+        check(9, 0);
+        check(16, 0);
+        check(17, 1);
+        check(40, 1);
+        check(41, 2);
+        busy.set(false);
+        check(50, 2);
+        check(99, 2);
+        busy.set(true);
+        check(100, 2);
+        busy.set(false);
+        check(101, 2);
+        shed.wake_recovered(|| panic!("a short lull cannot free a slot"));
+        check(151, 1);
+        let mut wakes = 0;
+        shed.wake_recovered(|| wakes += 1);
+        shed.wake_recovered(|| wakes += 1);
+        assert_eq!(wakes, 1);
+        check(200, 1);
+        check(201, 0);
+        shed.wake_recovered(|| wakes += 1);
+        assert_eq!(wakes, 2);
     }
 }

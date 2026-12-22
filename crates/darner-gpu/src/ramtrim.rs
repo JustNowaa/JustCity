@@ -231,13 +231,83 @@ pub(crate) fn backoff(back: u64, taken: u64, skipped: u32) -> u32 {
 }
 
 /// Whether a mapped file of that name is a display driver's shader cache.
+///
+/// @HombaGay420 (#3816, upstream vodka 15449c1, V84): a relocated cache
+/// (`%LOCALAPPDATA%\NVIDIA\DXCache` as a junction or symlink to another
+/// folder) maps under its target's path instead, so views under the resolved
+/// cache folder count as well.
 pub(crate) fn is_driver_cache(name: &str) -> bool {
+    in_driver_cache(name, resolved_cache_dir())
+}
+
+fn in_driver_cache(name: &str, resolved: Option<&str>) -> bool {
     let lower = name.to_ascii_lowercase().replace('/', "\\");
     let file = lower.rsplit('\\').next().unwrap_or("");
     (file.len() > 5 && file.ends_with(".nvph"))
         || ["\\nvidia\\dxcache\\", "\\nvidia\\glcache\\", "\\amd\\dxcache\\", "\\amd\\dxccache\\", "\\d3dscache\\"]
             .iter()
             .any(|dir| lower.contains(dir))
+        || resolved.is_some_and(|dir| lower.starts_with(dir))
+}
+
+/// `\Device\HarddiskVolumeN\...\` (lowercase, trailing backslash) of the
+/// folder `%LOCALAPPDATA%\NVIDIA\DXCache` finally resolves to, once. The
+/// system follows junctions and symlinks while opening (a reparse loop just
+/// fails to open), and this only widens which mapped views count. It never
+/// deletes or writes anything there; a trim only drops pages from our working set.
+fn resolved_cache_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        let dir = std::path::Path::new(&local).join("NVIDIA").join("DXCache");
+        let resolved = final_nt_path(&dir)?;
+        tracing::debug!(dir = %dir.display(), %resolved, "driver shader cache folder");
+        Some(resolved)
+    })
+    .as_deref()
+}
+
+fn final_nt_path(dir: &std::path::Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_NT,
+    };
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated path; no access rights, only to name the folder.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut name = [0u16; 1024];
+    // SAFETY: a valid handle; writes at most name.len() words.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(handle, name.as_mut_ptr(), name.len() as u32, VOLUME_NAME_NT)
+    };
+    // SAFETY: the handle opened above.
+    unsafe { CloseHandle(handle) };
+    let n = n as usize;
+    (n > 0 && n < name.len()).then(|| cache_prefix(&String::from_utf16_lossy(&name[..n])))?
+}
+
+/// Lowercase with one trailing backslash, so `...\DXCache2` never matches.
+/// Refuses a bare volume root, which would accept every mapped file on it.
+fn cache_prefix(nt: &str) -> Option<String> {
+    let trimmed = nt.trim_end_matches('\\');
+    let rest = trimmed.strip_prefix("\\Device\\")?;
+    // At least volume plus one folder.
+    (rest.matches('\\').count() >= 1).then(|| format!("{}\\", trimmed.to_ascii_lowercase()))
 }
 
 /// Whether a mapped-file region with that protection may be taken as a
@@ -284,6 +354,9 @@ static QUIET_MS: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicBool = AtomicBool::new(true);
 /// `soft`: 0 nothing, 1 short, 2 large.
 static WANT: AtomicU32 = AtomicU32::new(0);
+/// A long pipeline wait asked for the driver's cache mappings to be looked
+/// at again ([`long_wait`]).
+static RETRIM: AtomicBool = AtomicBool::new(false);
 /// [`crate::pipeline::made_so_far`] at the last sweep: a slice stops when it
 /// moved.
 static MADE_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -387,6 +460,20 @@ pub(crate) fn second(free: u64, total: u64) {
             }
         }
         Mode::Off => {}
+    }
+}
+
+/// A pipeline wait has lasted a second or more (upstream vodka a40d8cf,
+/// V07): wake the soft trimmer and ask it to look at the driver's cache
+/// mappings again, so a mapping the driver faulted back in before the
+/// compile returns is trimmed once the gate opens.
+pub(crate) fn long_wait() {
+    if mode() != Mode::Soft {
+        return;
+    }
+    RETRIM.store(true, Relaxed);
+    if WANT.load(Relaxed) != 0 {
+        soft::wake();
     }
 }
 
@@ -640,6 +727,9 @@ mod soft {
     fn slice(state: &mut State, why: Why, quiet_ms: u64, busy: bool) {
         let began = std::time::Instant::now();
         let now = crate::host::coarse_ms();
+        if RETRIM.swap(false, Relaxed) {
+            state.at = retrim_driver_cache(&mut state.list);
+        }
         if state.at >= state.list.len() || now.saturating_sub(state.made_at) >= LIST_MS {
             close_round(state);
             make_list(state);
@@ -685,6 +775,18 @@ mod soft {
                 state.at += 1;
             }
         }
+    }
+
+    /// A long pipeline wait asked for the driver's cache mappings to be looked
+    /// at again ([`long_wait`]): the driver may have faulted a trimmed mapping
+    /// back in before the compile returned. Resets the driver-cache ranges'
+    /// progress and returns where the walk starts (the list is sorted by
+    /// class, driver-cache first).
+    fn retrim_driver_cache(list: &mut [Range]) -> usize {
+        for range in list.iter_mut().filter(|range| range.class == Class::DriverCache) {
+            range.done = 0;
+        }
+        0
     }
 
     /// Whether the title's memory at `at` may be taken: committed, not
@@ -782,6 +884,25 @@ mod soft {
         list.sort_by_key(|r| (r.class as u8, r.at));
         state.list = list;
         state.at = 0;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_long_wait_asks_for_the_driver_cache_to_be_looked_at_again() {
+            let range = |class, done| Range { at: 0, len: 0x1000, class, done, found: 0 };
+            let mut list = vec![
+                range(Class::DriverCache, 0x1000),
+                range(Class::MappedFile, 0x1000),
+                range(Class::DriverCache, 0x800),
+            ];
+            assert_eq!(retrim_driver_cache(&mut list), 0);
+            assert_eq!(list[0].done, 0);
+            assert_eq!(list[1].done, 0x1000, "other classes keep their progress");
+            assert_eq!(list[2].done, 0);
+        }
     }
 }
 
@@ -890,6 +1011,71 @@ mod tests {
         assert!(!is_driver_cache(""));
         assert!(read_only_view(PAGE_READONLY) && read_only_view(PAGE_EXECUTE_READ));
         assert!(!read_only_view(PAGE_READWRITE) && !read_only_view(PAGE_WRITECOPY) && !read_only_view(PAGE_READONLY | PAGE_GUARD));
+    }
+
+    #[test]
+    fn names_a_relocated_driver_cache() {
+        let dir = cache_prefix(r"\Device\HarddiskVolume7\Shaders\DXCache").unwrap();
+        assert_eq!(dir, r"\device\harddiskvolume7\shaders\dxcache\");
+        let dir = Some(dir.as_str());
+        assert!(in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache\408da91c.nvph", dir));
+        assert!(in_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\a.nvph",
+            dir
+        ));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache2\a.nvph", dir));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\other.bin", dir));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache\a.nvph", None));
+    }
+
+    #[test]
+    fn refuses_a_volume_root_as_the_cache_folder() {
+        assert_eq!(cache_prefix(r"\Device\HarddiskVolume7\"), None);
+        assert_eq!(cache_prefix(r"\Device\HarddiskVolume7"), None);
+        assert_eq!(cache_prefix(r"C:\Shaders\DXCache"), None);
+        assert_eq!(
+            cache_prefix(r"\Device\HarddiskVolume7\DXCache\").as_deref(),
+            Some(r"\device\harddiskvolume7\dxcache\")
+        );
+    }
+
+    #[test]
+    fn resolves_a_real_folder_through_a_junction() {
+        // Removes the junction itself first (never the target's contents through
+        // it), then the temp tree, even when an assert below fails.
+        struct Cleanup {
+            base: std::path::PathBuf,
+            link: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.link);
+                let _ = std::fs::remove_dir_all(&self.base);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("darner-dxcache-{}", std::process::id()));
+        let target = base.join("Target").join("DXCache");
+        let link = base.join("Link");
+        let _cleanup = Cleanup { base: base.clone(), link: link.clone() };
+        std::fs::create_dir_all(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .expect("cmd /C mklink /J could not be started");
+        // A junction needs no admin rights; failing here means the test checked nothing.
+        assert!(
+            made.status.success(),
+            "mklink /J failed ({}): {}{}",
+            made.status,
+            String::from_utf8_lossy(&made.stdout),
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let via_link = final_nt_path(&link).unwrap();
+        assert_eq!(via_link, final_nt_path(&target).unwrap());
+        assert!(via_link.ends_with("\\target\\dxcache\\"), "{via_link}");
+        assert_eq!(final_nt_path(&base.join("missing")), None);
     }
 
     #[test]

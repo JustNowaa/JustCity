@@ -3314,6 +3314,14 @@ fn staged_from(resource: This) -> u32 {
         .map_or(u32::MAX, |s| s.first)
 }
 
+/// Whether a host copy is kept as it is because the range's level set is not all in its
+/// memory yet (a read open, a failed read, a growth not read yet): uploading the bytes
+/// there now would replace the copy that holds the complete set with partial ones
+/// (upstream larp-more-better 82a3657, #4020).
+fn keep_incomplete(larp: bool, stamp: u64, is_range: bool, complete: Option<bool>) -> bool {
+    larp && stamp == 0 && is_range && complete == Some(false)
+}
+
 /// Whether the levels from `first` on of `resource`'s host copy were filled
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
@@ -3343,7 +3351,16 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let size = layout.bytes_from(from) as usize;
     // JustCity (`DARNER_LARP_MIPS=2`): a range of the layer's whose bytes are the ones
     // whose digest is known ([`larp_same`]) is not read again.
-    let stamp = if crate::larpmips::on() { crate::larpmips::stamp(memory as usize) } else { 0 };
+    let larp = crate::larpmips::on();
+    let stamp = if larp { crate::larpmips::stamp(memory as usize) } else { 0 };
+    if keep_incomplete(
+        larp,
+        stamp,
+        larp && crate::larpmips::is_range(memory as usize),
+        larp.then(|| crate::larpmips::complete(memory as usize)).flatten(),
+    ) {
+        return true;
+    }
     if stamp != 0 {
         use std::sync::atomic::Ordering::Relaxed;
         if let Some(known) = larp_same(resource, stamp, from) {
@@ -3414,8 +3431,24 @@ pub(crate) fn larp_copy_same(resource: This) -> bool {
     let Some((memory, _)) = crate::resource::texture_memory(resource) else {
         return false;
     };
-    let stamp = crate::larpmips::stamp(memory as usize);
-    stamp != 0 && larp_same(resource, stamp, from) == Some(held)
+    let at = memory as usize;
+    let stamp = crate::larpmips::stamp(at);
+    stamp != 0 && crate::larpmips::complete(at) != Some(false) && larp_same(resource, stamp, from) == Some(held)
+}
+
+#[cfg(test)]
+mod incomplete_tests {
+    use super::keep_incomplete;
+
+    #[test]
+    fn an_incomplete_range_keeps_the_copy_it_has() {
+        assert!(keep_incomplete(true, 0, true, Some(false)));
+        assert!(!keep_incomplete(false, 0, true, Some(false)));
+        assert!(!keep_incomplete(true, 7, true, Some(false)));
+        assert!(!keep_incomplete(true, 0, false, Some(false)));
+        assert!(!keep_incomplete(true, 0, true, Some(true)));
+        assert!(!keep_incomplete(true, 0, true, None));
+    }
 }
 
 /// Where the levels from `first` on of a title texture are: address and

@@ -2218,6 +2218,22 @@ impl State {
         self.rebinds = [0; 2];
     }
 
+    /// Clears the state for a list reset with no pipeline, keeping its
+    /// allocations (the spare states of [`crate::list`]).
+    pub(crate) fn clear(&mut self) {
+        self.reset(std::ptr::null());
+        self.sample_mask = None;
+        self.host_list = (0, 0);
+        self.host_rests = 0;
+        self.root_args.clear();
+        self.quiet = false;
+        self.bar = Default::default();
+        #[cfg(test)]
+        {
+            self.root_binds = [0; 2];
+        }
+    }
+
     /// Clears guest and cached host bindings within a recording, retaining
     /// resources and descriptor-table allocations needed by previously
     /// recorded commands.
@@ -5516,7 +5532,8 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if self.sky_miss_left_out(p) || crate::probe::out(p) {
+        let pflags = crate::indirect::flags(p);
+        if self.sky_miss_left_out(pflags) || crate::probe::out(p) {
             return;
         }
         if !self.bind(list, p, true) {
@@ -5567,10 +5584,10 @@ impl State {
         }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+        if let Some(role) = pflags.ambient
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
-            && self.ambient(list, p, role)
+            && self.ambient(list, p, pflags, role)
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -5580,12 +5597,10 @@ impl State {
 
     /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
     /// root constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if unknown.
-    fn miss_layer(&self, p: &HostPipeline) -> u32 {
-        p.stages
-            .first()
-            .map(|s| s.translated())
-            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
-            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+    fn miss_layer(&self, flags: crate::indirect::PipelineFlags) -> u32 {
+        flags
+            .miss_layer_slot
+            .and_then(|slot| match self.roots_ref(true).get(usize::from(slot)) {
                 Some(Root::Constants(c)) => c.first().copied(),
                 _ => None,
             })
@@ -5600,16 +5615,22 @@ impl State {
     /// screen-space passes found. The transparent layer's runs: left out too, glass reflections
     /// formed in squares and slow shapes (RTX 5060 Ti, 2026-12-01). Water's are kept: without
     /// them its reflections hold earlier frames' bytes.
-    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+    fn sky_miss_left_out(&self, flags: crate::indirect::PipelineFlags) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("DARNER_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
+            && flags.ambient == Some(crate::ambient::Role::Miss)
+            && self.miss_layer(flags) == crate::ambient::MISS_OPAQUE
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
-    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+    fn ambient(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        flags: crate::indirect::PipelineFlags,
+        role: crate::ambient::Role,
+    ) -> bool {
         use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
@@ -5618,7 +5639,7 @@ impl State {
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
         let layer = match role {
-            Role::Miss => self.miss_layer(p),
+            Role::Miss => self.miss_layer(flags),
             _ => 0,
         };
         // The alpha layer only with DARNER_AMBIENT_SPECULAR_ALPHA=1: its pixels
@@ -7294,10 +7315,11 @@ impl State {
         if crate::barstat::on() {
             self.bar.other_work();
         }
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+        let flags = p.map(crate::indirect::flags);
+        if flags.is_none_or(|f| f.stores) {
             self.batch = None;
         }
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
+        if flags.is_none_or(|f| f.writes) {
             self.quiet = false;
         }
     }
@@ -7459,7 +7481,8 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
-        if kind == DISPATCH && self.sky_miss_left_out(p) {
+        let flags = crate::indirect::flags(p);
+        if kind == DISPATCH && self.sky_miss_left_out(flags) {
             once!("reflections' miss program left out for opaque surfaces (DARNER_RAYMISS_KEEP=1 runs it)");
             return false;
         }
@@ -7477,7 +7500,7 @@ impl State {
         let made_rects = !p.rects
             && kind == DRAW
             && self.topology == RECTANGLES
-            && !p.inputs.iter().any(|e| !e.per_instance);
+            && !flags.per_vertex_inputs;
         if made_rects {
             once!("indirect rectangles without vertex inputs drawn as their first triangle");
         }
@@ -7548,7 +7571,7 @@ impl State {
             && kind != DISPATCH
             && max == 1
             && count.is_none()
-            && !p.stages.iter().any(|stage| stage.translated().stores);
+            && !flags.stores;
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
         if !windowed || list.first_use(WINDOW_USE) {
@@ -7765,11 +7788,11 @@ impl State {
         // the run before: the tables noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role @ crate::ambient::Role::Miss) = flags.ambient
             && crate::ambient::on(role)
         {
             unsettle_indirect(list);
-            if self.ambient(list, p, role) {
+            if self.ambient(list, p, flags, role) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }

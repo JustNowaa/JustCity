@@ -42,10 +42,153 @@ use windows::core::Interface;
 #[cfg(test)]
 use windows::core::s;
 
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
 use crate::host::{HostList, host, transition};
+use crate::pipeline::host::HostPipeline;
+use darner_shader::RootType;
 
 pub(crate) mod batch;
 pub(crate) mod merge;
+
+/// What a host pipeline's stages say about indirect execution and draws,
+/// computed once per pipeline instead of walking its stages on every call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PipelineFlags {
+    /// Any stage can store to buffer memory.
+    pub(crate) stores: bool,
+    /// Any stage can write anywhere a later command may read.
+    pub(crate) writes: bool,
+    /// Any stage has a per-vertex input (not per-instance).
+    pub(crate) per_vertex_inputs: bool,
+    /// The first stage's ambient role, if any.
+    pub(crate) ambient: Option<crate::ambient::Role>,
+    /// The first stage's first root constant slot, if it reads one.
+    pub(crate) miss_layer_slot: Option<u8>,
+}
+
+impl PipelineFlags {
+    pub(crate) const EMPTY: Self = Self {
+        stores: false,
+        writes: false,
+        per_vertex_inputs: false,
+        ambient: None,
+        miss_layer_slot: None,
+    };
+
+    pub(crate) fn new(p: &HostPipeline) -> Self {
+        let mut stores = false;
+        let mut writes = false;
+        for stage in &p.stages {
+            let t = stage.translated();
+            stores |= t.stores;
+            writes |= t.writes;
+        }
+        let first = p.stages.first();
+        let ambient = first.and_then(|s| s.shader.ambient);
+        let miss_layer_slot = first
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .map(|u| u.slot);
+        Self {
+            stores,
+            writes,
+            per_vertex_inputs: p.inputs.iter().any(|e| !e.per_instance),
+            ambient,
+            miss_layer_slot,
+        }
+    }
+}
+
+/// `DARNER_INDIRECT_PRECOMPUTE` (on unless `0`): cache each pipeline's
+/// [`PipelineFlags`] instead of walking its stages at every indirect
+/// execution and draw.
+fn precompute() -> bool {
+    crate::toggled!("DARNER_INDIRECT_PRECOMPUTE")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlagsKey {
+    pso: usize,
+    name: u64,
+    inputs: u64,
+}
+
+const FLAGS_MOST: usize = 64;
+
+static FLAGS: Mutex<VecDeque<(FlagsKey, PipelineFlags)>> = Mutex::new(VecDeque::new());
+
+thread_local! {
+    static LAST_FLAGS: Cell<(usize, usize, usize, usize, usize, usize, PipelineFlags)> =
+        const { Cell::new((0, 0, 0, 0, 0, 0, PipelineFlags::EMPTY)) };
+}
+
+fn flags_key_of(pso: usize, name: &str, inputs: &[crate::pipeline::host::Input]) -> FlagsKey {
+    let mut name_hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in name.as_bytes() {
+        name_hash ^= u64::from(*b);
+        name_hash = name_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut inputs_hash = 0xcbf2_9ce4_8422_2325u64;
+    for e in inputs {
+        for w in [e.slot, e.offset, e.format, u32::from(e.per_instance)] {
+            inputs_hash ^= u64::from(w);
+            inputs_hash = inputs_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    FlagsKey { pso, name: name_hash, inputs: inputs_hash }
+}
+
+fn flags_key(p: &HostPipeline) -> FlagsKey {
+    flags_key_of(p.pso.as_raw() as usize, &p.name, &p.inputs)
+}
+
+/// [`PipelineFlags`] of `p`, cached by its pipeline state, name and inputs
+/// (a pipeline that changes is another key). Without the cache, computed
+/// each time.
+pub(crate) fn flags(p: &HostPipeline) -> PipelineFlags {
+    if !precompute() {
+        return PipelineFlags::new(p);
+    }
+    let p_ptr = p as *const HostPipeline as usize;
+    let pso = p.pso.as_raw() as usize;
+    let name = p.name.as_ptr() as usize;
+    let inputs = p.inputs.as_ptr() as usize;
+    let (name_len, inputs_len) = (p.name.len(), p.inputs.len());
+    if let Some(f) = LAST_FLAGS.with(|last| {
+        let (lp, lpso, lname, linputs, lname_len, linputs_len, f) = last.get();
+        (lp == p_ptr
+            && lpso == pso
+            && lname == name
+            && linputs == inputs
+            && lname_len == name_len
+            && linputs_len == inputs_len)
+            .then_some(f)
+    }) {
+        return f;
+    }
+    let key = flags_key(p);
+    let found = {
+        let cache = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.iter().find(|(k, _)| *k == key).map(|(_, f)| *f)
+    };
+    let f = match found {
+        Some(f) => f,
+        None => {
+            let f = PipelineFlags::new(p);
+            let mut cache = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= FLAGS_MOST {
+                cache.pop_front();
+            }
+            cache.push_back((key, f));
+            f
+        }
+    };
+    LAST_FLAGS.with(|last| last.set((p_ptr, pso, name, inputs, name_len, inputs_len, f)));
+    f
+}
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
@@ -4048,6 +4191,29 @@ void main() {
         };
         assert_eq!(total_hits, 7, "both GPU-written indirect records (3 + 4) must run");
         assert_eq!(spent, 7 * 64, "both back-to-back clamps must charge the shared budget");
+    }
+
+    #[test]
+    fn pipeline_flags_key_changes_with_name_and_inputs() {
+        use crate::pipeline::host::Input;
+        let input = |slot, offset, format, per_instance| Input { slot, offset, format, per_instance };
+        let base = flags_key_of(0x1000, "PS", &[input(0, 0, 2, false)]);
+        assert_eq!(base, flags_key_of(0x1000, "PS", &[input(0, 0, 2, false)]));
+        assert_ne!(base, flags_key_of(0x2000, "PS", &[input(0, 0, 2, false)]));
+        assert_ne!(base, flags_key_of(0x1000, "VS", &[input(0, 0, 2, false)]));
+        assert_ne!(base, flags_key_of(0x1000, "PS", &[input(0, 0, 2, true)]));
+        assert_ne!(base, flags_key_of(0x1000, "PS", &[input(1, 0, 2, false)]));
+        assert_ne!(base, flags_key_of(0x1000, "PS", &[]));
+        assert_eq!(
+            PipelineFlags::EMPTY,
+            PipelineFlags {
+                stores: false,
+                writes: false,
+                per_vertex_inputs: false,
+                ambient: None,
+                miss_layer_slot: None,
+            }
+        );
     }
 }
 
