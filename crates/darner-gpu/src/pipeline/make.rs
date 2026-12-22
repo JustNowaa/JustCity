@@ -114,6 +114,21 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
+/// The title's culling programs (the hashes [`crate::draw`]'s walls census counts):
+/// their pipelines are waited for without bound in-world, since a draw missing one
+/// leaves indirect draws reading another frame's counts (upstream vodka a40d8cf).
+const CULL_SHADERS: [&str; 9] = [
+    "55679a0547649d0b",
+    "89d08e561897d4e5",
+    "9209777e8face9dd",
+    "17af15c4015cb4b6",
+    "fdd56d97a806bcca",
+    "42f717f1b4d18e94",
+    "1c4b3c0547e3e6fa",
+    "9146291b38ea9ce1",
+    "42683eebec081520",
+];
+
 /// The compute programs that take 7 to 30 s each to make on a cold cache,
 /// before the slow list knows any of them ([`compute_first`]).
 fn long_compute(shaders: &[Arc<Shader>]) -> bool {
@@ -435,6 +450,18 @@ impl Pending {
     /// budget.
     fn waits_as_screen(&self) -> bool {
         (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
+    }
+
+    /// Whether one of its shaders is one of the title's culling programs
+    /// ([`CULL_SHADERS`]).
+    fn culls(&self) -> bool {
+        self.shaders.iter().any(|s| CULL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    /// Whether missing it leaves the picture wrong for good: a compute program, a pass
+    /// over the screen, a skinned mesh or a first-scene producer.
+    fn lasting(&self) -> bool {
+        self.graphics.is_none() || self.screen || self.character || self.scene_input
     }
 
     /// JustCity: its draws are dropped, not waited for, while the driver compiles it
@@ -1254,9 +1281,13 @@ fn since_epoch_us() -> u64 {
 
 /// A frame reached our window.
 pub(crate) fn presented() {
-    if held_limit().is_some() {
-        PRESENTED_US.store(since_epoch_us() + 1, Ordering::Relaxed);
-    }
+    PRESENTED_US.store(since_epoch_us() + 1, Ordering::Relaxed);
+}
+
+/// Whether no frame has reached our window yet: the title is still loading, and waits
+/// for pipelines are not bounded (upstream vodka a40d8cf).
+fn startup() -> bool {
+    PRESENTED_US.load(Ordering::Relaxed) == 0
 }
 
 /// How long the title may go without a present before pipeline waits stop
@@ -1323,10 +1354,40 @@ fn screen_wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// The first warning of a wait still running, then doubled ([`warning_due`]).
+const FIRST_WARNING: Duration = Duration::from_secs(5);
+
+fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
+    if elapsed < *next {
+        return false;
+    }
+    *next *= 2;
+    true
+}
+
+/// How long an in-world wait for `p` may last before its draws are dropped until the
+/// workers finish it (`None`: no bound: startup, or a culling program). Upstream vodka
+/// a40d8cf: a first uncached in-world pipeline took the driver 4 to 12 s, and the frame
+/// stood for all of it.
+fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
+    // Missing a cull leaves indirect draws reading another frame's counts.
+    if startup || p.culls() {
+        return None;
+    }
+    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+}
+
+/// Whether `p` has already been waited for its in-world bound: its draws stop waiting
+/// long and leave the compile to the workers.
+fn is_slow(waited: Duration, limit: Option<Duration>) -> bool {
+    limit.is_some_and(|limit| waited >= limit)
+}
+
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = FIRST_WARNING;
     // A driver-retry worker can release its claim because another key took the
     // shared slot. The cooldown can expire before the waiter runs again;
     // only a future demand can queue another attempt.
@@ -1335,12 +1396,25 @@ fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
         && !p.dropped_while_compiled()
         && !(p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
     {
-        let rest = budget.saturating_sub(started.elapsed());
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            crate::ramtrim::long_wait();
+        }
+        if warning_due(elapsed, &mut said) {
+            tracing::warn!(
+                s = elapsed.as_secs(),
+                key = %p.key(),
+                being_made = waiting(),
+                shaders = ?p.shaders,
+                "pipeline: a draw or dispatch is still waiting for it"
+            );
+        }
+        let rest = budget.saturating_sub(elapsed);
         if rest.is_zero() {
             return true;
         }
         let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = done.wait_timeout(held, rest.min(Duration::from_secs(1))).unwrap_or_else(|e| e.into_inner()).0;
     }
     false
 }
@@ -1528,7 +1602,10 @@ fn wait(p: &Pending, frame: u64) {
 
 /// As [`wait`], with `once` as the most `p` is waited for in the run.
 fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
-    let screen = p.waits_as_screen();
+    let limit = worker_wait_limit(p, startup());
+    let waited_before = Duration::from_millis(p.waited_ms.load(Ordering::Relaxed));
+    let slow = is_slow(waited_before, limit);
+    let screen = p.waits_as_screen() && !slow;
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
     }
@@ -1558,10 +1635,13 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
+    // In-world non-cull waits are bounded: past the bound the compile is left to the
+    // workers and the draws drop as other draws' do (upstream vodka a40d8cf).
+    let limit_left = limit.filter(|_| !slow).map(|limit| limit.saturating_sub(waited_before));
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // (Within what is left of its once-wait too.)
-        let room = [room, once_left].into_iter().flatten().min();
+        // (Within what is left of its once-wait and its in-world bound too.)
+        let room = [room, once_left, limit_left].into_iter().flatten().min();
         reserve_wait(&mut spent, frame, budget, room, shared)
     };
     if left.is_zero() {
@@ -1583,6 +1663,19 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     }
     let waited = started.elapsed().min(left);
     let before = p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    if let Some(limit) = limit
+        && !slow
+        && timed_out
+        && Duration::from_millis(before) + waited >= limit
+    {
+        tracing::warn!(
+            key = %p.key(),
+            frame,
+            ms = (Duration::from_millis(before) + waited).as_millis() as u64,
+            lasting = p.lasting(),
+            "pipeline: in-world wait expired, dropping its draws until the workers finish it"
+        );
+    }
     if let Some(cap) = once
         && Duration::from_millis(before) < cap
         && Duration::from_millis(before) + waited >= cap
@@ -3452,6 +3545,57 @@ mod tests {
         assert!(began.elapsed() < Duration::from_millis(50), "the next frame does not wait again");
         assert!(p.waited_ms.load(Ordering::Relaxed) >= cap.as_millis() as u64);
         let_down(&p);
+    }
+
+    /// In-world waits for a pipeline are bounded (4 s for a draw, 10 s for a lasting one),
+    /// except at startup and for the title's culling programs (upstream vodka a40d8cf).
+    #[test]
+    fn in_world_waits_are_bounded_except_at_startup_and_for_culls() {
+        let draw = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa2"], false, 3);
+        assert!(!draw.culls() && !draw.lasting());
+        assert_eq!(worker_wait_limit(&draw, false), Some(Duration::from_secs(4)));
+        assert_eq!(worker_wait_limit(&draw, true), None, "startup waits are not bounded");
+        let screen = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa3"], true, 3);
+        assert!(screen.lasting());
+        assert_eq!(worker_wait_limit(&screen, false), Some(Duration::from_secs(10)));
+        let compute = of_shaders(&["aaaaaaaaaaaaaaa4"], false, 3);
+        assert!(compute.lasting());
+        assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
+        let mut character = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa5"], false, 3);
+        character.character = true;
+        assert!(character.lasting());
+        assert_eq!(worker_wait_limit(&character, false), Some(Duration::from_secs(10)));
+        let mut scene = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa6"], false, 3);
+        scene.scene_input = true;
+        assert!(scene.lasting());
+        assert_eq!(worker_wait_limit(&scene, false), Some(Duration::from_secs(10)));
+        // A culling program's pipeline is waited for without bound, in-world too.
+        for hashes in [&["55679a0547649d0b", "aaaaaaaaaaaaaaa2"][..], &["55679a0547649d0b"][..]] {
+            let cull = of_shaders(hashes, false, 3);
+            assert!(cull.culls());
+            assert_eq!(worker_wait_limit(&cull, false), None);
+        }
+        // Past the bound the pipeline is slow: its draws stop waiting long.
+        assert!(!is_slow(Duration::from_millis(3999), Some(Duration::from_secs(4))));
+        assert!(is_slow(Duration::from_secs(4), Some(Duration::from_secs(4))));
+        assert!(!is_slow(Duration::from_secs(60), None));
+    }
+
+    #[test]
+    fn warning_schedule() {
+        let mut next = FIRST_WARNING;
+        let warnings: Vec<_> = (0..=41).filter(|&s| warning_due(Duration::from_secs(s), &mut next)).collect();
+        assert_eq!(warnings, [5, 10, 20, 40]);
+    }
+
+    #[test]
+    fn a_wait_past_its_budget_times_out_in_slices() {
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let started = Instant::now();
+        assert!(wait_for_pipeline(&p, started, Duration::from_millis(60)));
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(p.made.get().is_none());
     }
 
     /// A pipeline a draw waits on goes before the requests asked earlier,
