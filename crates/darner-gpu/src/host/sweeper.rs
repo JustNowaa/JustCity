@@ -195,7 +195,7 @@ fn run() {
         let due = LINE.next();
         SLICES.with_borrow_mut(|s| *s = Slices::begin("the pass's start"));
         if due.whole.is_some() {
-            super::sweep_pass(false);
+            super::sweepfree::sweep(|| super::sweep_pass(false));
         }
         if due.census {
             slice("the memory census");

@@ -20,6 +20,9 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+mod cardwait;
+mod sweepfree;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -923,7 +926,7 @@ fn sweep() {
         // (its `let_go_idle` is the one asked for): the textures' sweep
         // runs on one thread at a time.
         if !(sweep_off_thread() && sweeper::ask(now_ms())) {
-            crate::resource::let_go_idle();
+            sweepfree::sweep(crate::resource::let_go_idle);
             reclaimed_request = true;
         }
     }
@@ -943,7 +946,7 @@ fn sweep() {
     if sweep_off_thread() && sweeper::ask(now) {
         return;
     }
-    sweep_pass(reclaimed_request);
+    sweepfree::sweep(|| sweep_pass(reclaimed_request));
 }
 
 /// The whole sweep off the submitting thread ([`sweeper`],
@@ -1073,13 +1076,24 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// The submission count a retirement waits behind: those begun, and those
+/// the title made and the host has not begun yet ([`crate::queue::queued`]).
+pub(super) fn started() -> u64 {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued()
+}
+
+/// The newest submission all before which have finished.
+pub(super) fn finished() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    let Some(object) = sweepfree::capture(object) else { return };
     // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    let started = started();
+    if bury_lag() == 0 && started <= finished() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -1093,9 +1107,9 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    let Some(object) = sweepfree::capture_resource(object) else { return };
+    let started = started();
+    if bury_lag() == 0 && started <= finished() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -1152,10 +1166,14 @@ fn bury_pool() -> Option<&'static BuryPool> {
     })
 }
 
+/// Batches waiting for the `darner-bury` thread at most; past that they are
+/// dropped on the thread that buried them.
+const MAX_PENDING_BATCHES: usize = 64;
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
-    const MAX_PENDING_BATCHES: usize = 64;
+    sweepfree::bury(finished);
     uav_pool::drain_retired_uavs(finished);
     let finished = finished.saturating_sub(bury_lag());
     let timing = relay_timing().then(Instant::now);
@@ -1204,6 +1222,25 @@ fn bury(finished: u64) {
             );
         }
     }
+}
+
+/// Drops objects whose submission tags have completed ([`sweepfree`]): off
+/// the thread that buried them when the `darner-bury` thread takes them.
+fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
+    let done: Vec<(u64, Retired)> = objects.into_iter().map(|object| (0, object)).collect();
+    if done.is_empty() {
+        return;
+    }
+    if let Some(pool) = bury_pool() {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < MAX_PENDING_BATCHES {
+            q.push_back(done);
+            drop(q);
+            pool.ready.notify_one();
+            return;
+        }
+    }
+    drop(done);
 }
 
 #[cfg(test)]
@@ -7455,13 +7492,35 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
-    let status = unsafe { WaitForSingleObject(event, INFINITE) };
-    if status != WAIT_OBJECT_0 {
-        fail(format_args!("{context}: fence wait failed: {status:?}"));
+    if cardwait::mode() != cardwait::Mode::Off {
+        cardwait::wait(event, context, || {
+            let (started, finished) = submissions();
+            tracing::warn!(context, started, finished, "a card wait has not ended after 5 s");
+        });
+    } else {
+        let status = unsafe { WaitForSingleObject(event, INFINITE) };
+        if status != WAIT_OBJECT_0 {
+            fail(format_args!("{context}: fence wait failed: {status:?}"));
+        }
     }
     let completed = unsafe { fence.GetCompletedValue() };
     if !fence_reached(completed, target) {
         fail(format_args!("{}", fence_short(context, completed, target)));
+    }
+}
+
+/// Waits for a card event in one-second slices ([`cardwait`]), so a removed
+/// device or a stuck GPU is named before the title's own watchdog ends the
+/// run. `DARNER_CARD_WAIT=0`: the old unbounded wait.
+fn wait_card(event: HANDLE, what: &str) {
+    if cardwait::mode() != cardwait::Mode::Off {
+        cardwait::wait(event, what, || {
+            let (started, finished) = submissions();
+            tracing::warn!(what, started, finished, "a card wait has not ended after 5 s");
+        });
+    } else {
+        // SAFETY: the caller owns this event for the duration of the wait.
+        unsafe { WaitForSingleObject(event, INFINITE) };
     }
 }
 
@@ -10584,7 +10643,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_card(self.event, "card copies fetched");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -11061,7 +11120,7 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_card(self.event, "submissions sent ahead");
                             stood(waiting);
                             working(true);
                         }
@@ -19413,6 +19472,9 @@ impl Host {
                 }
             }
         }
+        // The sharpen pass's copy is let go here, on the present thread, once
+        // the menu has turned sharpening off (upstream vodka 15449c1, V84).
+        crate::sharpen::trim_disabled();
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {

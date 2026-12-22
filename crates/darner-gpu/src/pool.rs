@@ -550,8 +550,8 @@ enum Fit {
     /// The fullest block with room first ([`fullest_first`]), its lowest
     /// place that fits.
     Fullest,
-    /// As [`Fit::Best`] with `DARNER_TEX_COMPACT=1` ([`tex_compact`]), else
-    /// as [`Fit::Fullest`]: the pools of textures.
+    /// As [`Fit::Best`] while [`tex_compact`] says so, else as
+    /// [`Fit::Fullest`]: the pools of textures.
     Textures,
     /// The free range with the least left over ([`Pool::best_fit`]), while
     /// the blocks that hold something have [`COMPACT_SLACK`] free.
@@ -559,26 +559,79 @@ enum Fit {
     Best,
 }
 
-/// `DARNER_TEX_COMPACT=1` (off by default): textures are cut from the free
-/// range of their pool that fits them closest ([`Pool::best_fit`]) instead of
-/// the lowest place of the fullest block. The card's figures in a downtown
-/// drive (RTX 5070, Series X, card ledger): 600 to 860 MB free inside texture
-/// blocks that hold something, while textures waited for card room. A hole
-/// filled by the texture that fits it best leaves the wide ranges for the
-/// wide textures, which otherwise opened new blocks; blocks under a quarter
-/// full come last, so they still empty and go ([`Pool::reclaim`]).
+/// How `DARNER_TEX_COMPACT` asks for the placement of textures ([`tex_compact`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Compact {
+    /// `0` or `off`: the lowest place of the fullest block, as before.
+    Off,
+    /// Unset (the default): best fit only while the card is within
+    /// [`COMPACT_NEAR`] of its target (upstream cab1ce0, V57).
+    Pressure,
+    /// `always` or `1`: best fit whatever the card's use.
+    Always,
+}
+
+/// `DARNER_TEX_COMPACT` (on by default, under VRAM pressure): textures are
+/// cut from the free range of their pool that fits them closest
+/// ([`Pool::best_fit`]) instead of the lowest place of the fullest block.
+/// The card's figures in a downtown drive (RTX 5070, Series X, card ledger):
+/// 600 to 860 MB free inside texture blocks that hold something, while
+/// textures waited for card room. A hole filled by the texture that fits it
+/// best leaves the wide ranges for the wide textures, which otherwise opened
+/// new blocks; blocks under a quarter full come last, so they still empty
+/// and go ([`Pool::reclaim`]).
+///
+/// Upstream vodka v0.6.0 (3fa131b, V56) made the compaction on by default and
+/// cab1ce0 (V57) gated it on the card's memory: relocating textures copies
+/// up to 32 MiB on the graphics queue, so it only pays when the card is
+/// within 256 MiB of its target. Here the gate is the park's target
+/// ([`park_card_target`], less the room kept for card copies), as the
+/// texture pass last weighed the card ([`park_card_room`]). `=0` turns it
+/// off, `=always` (or `=1`, the old opt-in) skips the gate.
 fn tex_compact() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("DARNER_TEX_COMPACT");
-        if on {
+    static MODE: std::sync::OnceLock<Compact> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = compact_mode_of(std::env::var("DARNER_TEX_COMPACT").ok().as_deref());
+        if mode != Compact::Off {
             tracing::info!(
-                "texture blocks: textures go to the free range that fits them closest while {} MiB or more are free in blocks that hold something (DARNER_TEX_COMPACT=1)",
-                COMPACT_SLACK >> 20
+                always = mode == Compact::Always,
+                "texture blocks: textures go to the free range that fits them closest while {} MiB or more are free in blocks that hold something, and the card is within {} MiB of its target (DARNER_TEX_COMPACT; 0 turns it off, always skips the pressure gate)",
+                COMPACT_SLACK >> 20,
+                COMPACT_NEAR >> 20
             );
         }
-        on
-    })
+        mode
+    });
+    match mode {
+        Compact::Off => false,
+        Compact::Always => true,
+        Compact::Pressure => card_near(),
+    }
+}
+
+/// See [`tex_compact`].
+fn compact_mode_of(asked: Option<&str>) -> Compact {
+    match asked.map(str::trim) {
+        Some("0" | "off" | "false") => Compact::Off,
+        Some("always" | "1") => Compact::Always,
+        _ => Compact::Pressure,
+    }
+}
+
+/// How close to its target the card's use must be for [`tex_compact`] to
+/// compact: 256 MiB (upstream cab1ce0).
+const COMPACT_NEAR: u64 = 256 << 20;
+
+/// Whether the card's use is within [`COMPACT_NEAR`] of its target, as the
+/// texture pass last weighed it ([`park_card_room`]).
+fn card_near() -> bool {
+    near_target(CARD_USED.load(Ordering::Relaxed), CARD_TARGET.load(Ordering::Relaxed))
+}
+
+/// [`card_near`]'s comparison: `used` within [`COMPACT_NEAR`] of `target`
+/// (0: not weighed yet).
+fn near_target(used: u64, target: u64) -> bool {
+    used != 0 && target != 0 && used > target.saturating_sub(COMPACT_NEAR)
 }
 
 /// Free bytes in the blocks that hold something under which [`Fit::Best`]
@@ -1049,6 +1102,10 @@ pub(crate) fn park_on() -> bool {
 /// The card's budget as the last texture pass had it (DXGI's figure, the
 /// player's video memory limit applied); 0 before the first pass.
 static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// The card's use and the target the texture pass last weighed it against
+/// ([`park_card_room`]): for [`card_near`]'s gate on [`tex_compact`].
+static CARD_USED: AtomicU64 = AtomicU64::new(0);
+static CARD_TARGET: AtomicU64 = AtomicU64::new(0);
 
 /// The park's card target for a card of `budget` bytes (0: not known yet)
 /// with the player's limit `limit_mb` and `DARNER_TEX_PARK_CARD_MB` as
@@ -1242,8 +1299,9 @@ pub(crate) fn park_target_less_kept(target: u64, kept: u64) -> u64 {
 /// The texture pass's word on card blocks ([`card_may_grow`]) and parked
 /// blocks ([`refresh_park_shared_room`]).
 pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
-    if let Some([budget, _, shared_budget, shared_used]) = memory {
+    if let Some([budget, used, shared_budget, shared_used]) = memory {
         CARD_BUDGET.store(budget, Ordering::Relaxed);
+        CARD_USED.store(used, Ordering::Relaxed);
         PC_SHARED[0].store(shared_budget, Ordering::Relaxed);
         PC_SHARED[1].store(shared_used, Ordering::Relaxed);
     }
@@ -1254,6 +1312,7 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
     // card's time went from 38 to 113 ms a frame and the game from 14.8 to 6.7 fps (runs
     // f-base and f-room80, 2026-12-01).
     let target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
+    CARD_TARGET.store(target, Ordering::Relaxed);
     let min_block = if small_apart() { small_texture_block_size() } else { texture_block_size() };
     CARD_ROOM.store(card_may_grow(room, memory, target, min_block), Ordering::Relaxed);
     CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
@@ -3004,6 +3063,34 @@ mod tests {
         assert_eq!(park_target_less_kept(10 * GIB, 0), 10 * GIB);
         assert_eq!(park_target_less_kept(10 * GIB, GIB), 9 * GIB);
         assert_eq!(park_target_less_kept(GIB + 5, GIB), GIB);
+    }
+
+    /// `DARNER_TEX_COMPACT`: on under pressure by default (upstream V56/V57),
+    /// `0` off, `always` (or the old `1`) skips the gate.
+    #[test]
+    fn texture_compaction_is_on_under_pressure_by_default() {
+        assert_eq!(compact_mode_of(None), Compact::Pressure);
+        assert_eq!(compact_mode_of(Some("")), Compact::Pressure);
+        assert_eq!(compact_mode_of(Some("0")), Compact::Off);
+        assert_eq!(compact_mode_of(Some(" off ")), Compact::Off);
+        assert_eq!(compact_mode_of(Some("always")), Compact::Always);
+        assert_eq!(compact_mode_of(Some("1")), Compact::Always);
+        assert_eq!(compact_mode_of(Some("2")), Compact::Pressure);
+    }
+
+    /// The gate: within 256 MiB of the target, and not before the card has
+    /// been weighed.
+    #[test]
+    fn compaction_waits_until_the_card_is_near_its_target() {
+        const MB: u64 = 1 << 20;
+        let target = 10_000 * MB;
+        assert!(!near_target(0, target), "not weighed yet");
+        assert!(!near_target(9_000 * MB, 0), "no target yet");
+        assert!(!near_target(9_743 * MB, target), "257 MiB under the target");
+        assert!(near_target(9_744 * MB, target), "256 MiB under the target");
+        assert!(near_target(10_000 * MB, target));
+        assert!(near_target(10_500 * MB, target), "over the target");
+        assert!(near_target(MB, 100 * MB), "a target under the margin saturates");
     }
 
     /// The park's card target follows the card: nine tenths of its budget

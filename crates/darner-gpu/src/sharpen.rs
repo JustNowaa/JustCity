@@ -44,7 +44,8 @@
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -68,14 +69,15 @@ const RS: &str = "RootConstants(num32BitConstants=28, b0), DescriptorTable(SRV(t
 const WORDS: usize = 28;
 
 /// The sharpness the switch names: a number in 0..=1 (clamped); anything
-/// else is 0, off.
+/// else is 0, off. Off always has zero bits, including for negative zero and
+/// values that round to zero (upstream vodka 15449c1, V84).
 pub(crate) fn parse(value: &str) -> f32 {
     value
         .trim()
-        .parse::<f32>()
+        .parse::<f64>()
         .ok()
-        .filter(|v| v.is_finite())
-        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.min(1.0) as f32)
 }
 
 /// The sharpness now, as bits (read at start, changed by [`set`]).
@@ -96,7 +98,31 @@ pub(crate) fn strength() -> f32 {
 
 /// The F1 menu changed the switch to `value` (from the next upscaling on).
 pub(crate) fn set(value: &str) {
-    cell().store(parse(value).to_bits(), Relaxed);
+    let s = parse(value);
+    if cell().swap(s.to_bits(), AcqRel) != 0 && s == 0.0 {
+        TRIM_DISABLED.store(true, Release);
+    }
+}
+
+/// The sharpening was turned off since the last present ([`trim_disabled`]).
+static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Retire the cache owner on present, keeping driver work out of settings
+/// callbacks. Recorded lists hold their own references (@NebulaeTUT, PR
+/// #3741; upstream vodka 15449c1, V84).
+pub(crate) fn trim_disabled() {
+    if TRIM_DISABLED.load(Relaxed) && TRIM_DISABLED.swap(false, AcqRel) {
+        let copy = {
+            let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
+            pass.as_mut().and_then(|pass| take_disabled_copy(cell(), &mut pass.copy))
+        };
+        drop(copy);
+    }
+}
+
+fn take_disabled_copy<T>(asked: &AtomicU32, copy: &mut Option<T>) -> Option<T> {
+    // Sharpening may have been re-enabled while the request was pending.
+    if asked.load(Acquire) == 0 { copy.take() } else { None }
 }
 
 /// `DARNER_SHARPEN_HDR`: `0` SDR mode, `1` HDR linear mode, unset: by the
@@ -544,6 +570,9 @@ fn record(
     pipe: &Pipe,
 ) -> bool {
     let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
+    if strength() <= 0.0 {
+        return false;
+    }
     if pass.is_none() {
         // SAFETY: a descriptor heap of ours.
         let made = unsafe {
@@ -763,6 +792,40 @@ mod tests {
         assert_eq!(parse("on"), 0.0);
         assert_eq!(parse("NaN"), 0.0);
         assert_eq!(parse("inf"), 0.0);
+        // Off always has zero bits: negative zero and values that round to
+        // zero as f32 are the same off as "0".
+        assert_eq!(parse("-0").to_bits(), 0);
+        assert_eq!(parse("-0.0").to_bits(), 0);
+        assert_eq!(parse("1e-50").to_bits(), 0);
+        assert_eq!(parse("1e-46").to_bits(), 0);
+        assert_eq!(parse("1e-30").to_bits(), (1e-30f32).to_bits());
+    }
+
+    #[test]
+    fn a_disabled_copy_is_taken_only_while_the_switch_is_off() {
+        let asked = AtomicU32::new(0);
+        let mut copy = Some(7u32);
+        assert_eq!(take_disabled_copy(&asked, &mut copy), Some(7));
+        assert_eq!(copy, None);
+        let asked = AtomicU32::new(0.5f32.to_bits());
+        let mut copy = Some(7u32);
+        assert_eq!(take_disabled_copy(&asked, &mut copy), None);
+        assert_eq!(copy, Some(7));
+    }
+
+    #[test]
+    fn turning_sharpening_off_asks_for_the_copy_to_be_dropped() {
+        let old = cell().swap(0, AcqRel);
+        set("0.5");
+        assert_eq!(strength(), 0.5);
+        TRIM_DISABLED.store(false, Relaxed);
+        set("0.5");
+        assert!(!TRIM_DISABLED.load(Relaxed), "no change, no request");
+        set("0");
+        assert!(TRIM_DISABLED.load(Relaxed));
+        trim_disabled();
+        assert!(!TRIM_DISABLED.load(Relaxed));
+        cell().store(old, Release);
     }
 
     /// NIS_Config.h's numbers at the middle of the slider (no extra scaling),
