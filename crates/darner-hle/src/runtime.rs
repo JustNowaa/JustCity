@@ -354,7 +354,7 @@ pub fn use_console_timers() {
     // when its window is not the one in front, as while its owner works in
     // another window or streams. The console has eight cores alike and no
     // such mode. `DARNER_EFFICIENCY_MODE=1` leaves the system its choice.
-    let execution = if std::env::var_os("DARNER_EFFICIENCY_MODE").is_some_and(|v| v == "1") {
+    let execution = if efficiency_mode_kept() {
         0
     } else {
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED
@@ -377,6 +377,171 @@ pub fn use_console_timers() {
     ahead_of_other_programs();
     darner_gpu::place_process();
 }
+
+/// Whether the process and its threads leave the system's efficiency mode
+/// alone (`DARNER_EFFICIENCY_MODE=1`).
+#[cfg(windows)]
+fn efficiency_mode_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("DARNER_EFFICIENCY_MODE").is_some_and(|v| v == "1"))
+}
+
+/// Opts the calling thread out of Windows 11 EcoQoS execution-speed
+/// throttling (`SetThreadInformation(ThreadPowerThrottling)` with
+/// `EXECUTION_SPEED` cleared), as [`use_console_timers`] does for the whole
+/// process. `DARNER_EFFICIENCY_MODE=1` leaves the system its choice, as there.
+#[cfg(windows)]
+pub fn disable_thread_power_throttling() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    if efficiency_mode_kept() {
+        return;
+    }
+    let keep = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: our own thread's pseudo-handle; `keep` outlives the call.
+    let ok = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const keep).cast(),
+            size_of_val(&keep) as u32,
+        )
+    } != 0;
+    if !ok {
+        tracing::debug!(error = %std::io::Error::last_os_error(), "the thread's power throttling could not be turned off");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn disable_thread_power_throttling() {}
+
+/// Where audio workers are kept (`DARNER_AUDIO_CORES`): `fast` (the default)
+/// follows the host's fast cores on a hybrid processor, `primary` picks one
+/// logical processor per physical core (no SMT sibling contention), `all`
+/// leaves them on every processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioCores {
+    Fast,
+    Primary,
+    All,
+}
+
+impl AudioCores {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("primary") => Self::Primary,
+            Some("all") => Self::All,
+            _ => Self::Fast,
+        }
+    }
+
+    #[cfg(windows)]
+    fn get() -> Self {
+        static POLICY: std::sync::OnceLock<AudioCores> = std::sync::OnceLock::new();
+        *POLICY.get_or_init(|| {
+            let raw = std::env::var("DARNER_AUDIO_CORES").ok();
+            let policy = Self::parse(raw.as_deref());
+            if let Some(value) = raw
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !matches!(*v, "fast" | "primary" | "all"))
+            {
+                tracing::warn!(value, "audio: unknown DARNER_AUDIO_CORES, using fast (fast, primary or all)");
+            }
+            policy
+        })
+    }
+}
+
+/// The CPU set ids an audio worker is kept on: the host's fast cores on a
+/// hybrid processor, or one logical processor per physical core for
+/// `primary`; empty when every core is alike (`fast`) or the policy is `all`.
+fn audio_core_ids(sets: &[(u32, u8, u8, u8)], policy: AudioCores) -> Vec<u32> {
+    if policy == AudioCores::All || sets.is_empty() {
+        return Vec::new();
+    }
+    let best = sets.iter().map(|set| set.1).max().unwrap_or(0);
+    let fast: Vec<&(u32, u8, u8, u8)> = sets.iter().filter(|set| set.1 == best).collect();
+    let hybrid = fast.len() < sets.len();
+    let chosen: Vec<&(u32, u8, u8, u8)> = match policy {
+        AudioCores::Fast => {
+            if !hybrid {
+                return Vec::new();
+            }
+            fast
+        }
+        AudioCores::Primary => {
+            let pool: Vec<&(u32, u8, u8, u8)> = if hybrid { fast } else { sets.iter().collect() };
+            let mut by_core = std::collections::BTreeMap::<u8, &(u32, u8, u8, u8)>::new();
+            for set in pool {
+                by_core
+                    .entry(set.3)
+                    .and_modify(|kept| {
+                        if set.2 < kept.2 {
+                            *kept = set;
+                        }
+                    })
+                    .or_insert(set);
+            }
+            by_core.into_values().collect()
+        }
+        AudioCores::All => unreachable!(),
+    };
+    chosen.into_iter().map(|set| set.0).collect()
+}
+
+/// Keeps the calling audio worker on the fast cores (`DARNER_AUDIO_CORES`).
+/// Mirrors `darner_gpu::cores::keep_on_fast_cores`, which is not reachable
+/// from this crate (private module).
+#[cfg(windows)]
+pub fn keep_audio_on_fast_cores(what: &str) {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetThreadSelectedCpuSets};
+    let policy = AudioCores::get();
+    if policy == AudioCores::All {
+        return;
+    }
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut sets = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 {
+            sets.push((set.Id, set.EfficiencyClass, set.LogicalProcessorIndex, set.CoreIndex));
+        }
+        at += info.Size as usize;
+    }
+    let ids = audio_core_ids(&sets, policy);
+    if ids.is_empty() {
+        return;
+    }
+    // SAFETY: our own thread and a list of the system's own set ids.
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32) } == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "audio: the thread could not be kept on the fast cores");
+    } else {
+        tracing::info!(what, cores = ids.len(), of = sets.len(), ?policy, "audio: worker kept on the fast cores (DARNER_AUDIO_CORES)");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn keep_audio_on_fast_cores(_what: &str) {}
 
 /// The title's streaming thread runs below normal priority (on the console
 /// nobody else wants its core) and does all of the title's loading: a
@@ -496,5 +661,38 @@ mod tests {
         forget_image(base_b);
         assert_eq!(image_named(name_b), None);
         assert_eq!(image_path(base_b), None);
+    }
+
+    #[test]
+    fn audio_core_policy_parses_fast_primary_and_all() {
+        assert_eq!(AudioCores::parse(None), AudioCores::Fast);
+        assert_eq!(AudioCores::parse(Some("")), AudioCores::Fast);
+        assert_eq!(AudioCores::parse(Some(" fast ")), AudioCores::Fast);
+        assert_eq!(AudioCores::parse(Some("primary")), AudioCores::Primary);
+        assert_eq!(AudioCores::parse(Some("all")), AudioCores::All);
+        assert_eq!(AudioCores::parse(Some("bogus")), AudioCores::Fast);
+    }
+
+    #[test]
+    fn audio_core_ids_follow_the_fast_class_or_one_logical_per_core() {
+        // 4 fast cores with SMT (8 logical) and 4 slow E-cores (8 logical).
+        let mut sets = Vec::new();
+        for core in 0..4u8 {
+            sets.push((256 + u32::from(core) * 2, 1u8, core * 2, core));
+            sets.push((256 + u32::from(core) * 2 + 1, 1u8, core * 2 + 1, core));
+        }
+        for core in 4..8u8 {
+            sets.push((256 + u32::from(core) * 2, 0u8, core * 2, core));
+            sets.push((256 + u32::from(core) * 2 + 1, 0u8, core * 2 + 1, core));
+        }
+        let fast = audio_core_ids(&sets, AudioCores::Fast);
+        assert_eq!(fast.len(), 8);
+        assert!(fast.iter().all(|id| (256..264).contains(id)));
+        assert_eq!(audio_core_ids(&sets, AudioCores::Primary), vec![256, 258, 260, 262]);
+        assert!(audio_core_ids(&sets, AudioCores::All).is_empty());
+        // Homogeneous host: fast binds nothing, primary still avoids SMT siblings.
+        let alike: Vec<_> = sets.iter().filter(|set| set.1 == 1).copied().collect();
+        assert!(audio_core_ids(&alike, AudioCores::Fast).is_empty());
+        assert_eq!(audio_core_ids(&alike, AudioCores::Primary), vec![256, 258, 260, 262]);
     }
 }

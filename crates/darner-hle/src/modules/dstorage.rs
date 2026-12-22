@@ -1292,11 +1292,13 @@ fn scheduler() -> Option<&'static Scheduler> {
         let shared = free >= all;
         // JustCity ([`cores_all`]): not kept on the other half, and one for each processor.
         let everywhere = !shared && cores_all();
+        let ram = total_ram_gib();
+        let cap = memory_cap(ram);
         let workers = match number("DARNER_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
-            _ if shared => shared_workers(all),
-            _ if everywhere => all,
-            _ => free,
+            _ if shared => shared_workers(all).min(cap),
+            _ if everywhere => dstorage_workers_for(ram, all),
+            _ => free.min(cap),
         };
         let priority = number("DARNER_DSTORAGE_PRIORITY").map_or(if shared { 0 } else { -1 }, |p| p.clamp(-2, 2));
         let started = (0..workers)
@@ -1304,6 +1306,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
+                        crate::runtime::disable_thread_power_throttling();
                         #[cfg(windows)]
                         if !everywhere {
                             darner_gpu::keep_off_the_frames_cores("dstorage");
@@ -1326,6 +1329,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         batch_times::WORKERS.store(started, Ordering::Relaxed);
         tracing::info!(
             workers = started,
+            ram_gib = ?ram,
+            cap,
             priority,
             on_all_processors = everywhere || shared,
             wake_one = wake_one(),
@@ -1678,6 +1683,40 @@ pub(crate) mod stream_log {
 /// workers it was 1.8 MB; with 8 the frames were as with 4.
 fn shared_workers(processors: usize) -> usize {
     (processors / 4).clamp(2, 8)
+}
+
+/// The PC's physical memory in GiB (rounded down), for the worker tiers.
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Physical-RAM worker tiers: RAM shared with pipeline compilation, staging
+/// and per-worker decode buffers limits the default worker pool, with a
+/// ceiling of 16 threads. Explicit `DARNER_DSTORAGE_WORKERS` overrides win.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(_) => 16,
+        None => 8,
+    }
+}
+
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    parallelism.max(1).min(memory_cap(ram_gib))
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -3082,8 +3121,59 @@ fn log_native_completion() {
     }
 }
 
-/// How often a read the host refuses is tried again (about 0.25 s in all).
-const READ_RETRIES: u32 = 8;
+/// Waits between retries when Windows refuses a read for a transient resource
+/// error, in milliseconds (~1.5 s total).
+const RETRY_WAITS_MS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// Transient Windows resource errors where a read may succeed after waiting
+/// briefly: `ERROR_NOT_ENOUGH_MEMORY` (8), `ERROR_OUTOFMEMORY` (14),
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES` (1451),
+/// `ERROR_PAGED_SYSTEM_RESOURCES` (1452), `ERROR_WORKING_SET_QUOTA` (1453),
+/// `ERROR_COMMITMENT_LIMIT` (1455).
+fn is_transient_resource_error(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_COMMITMENT_LIMIT, ERROR_NONPAGED_SYSTEM_RESOURCES, ERROR_NOT_ENOUGH_MEMORY,
+        ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_PAGED_SYSTEM_RESOURCES,
+        ERROR_WORKING_SET_QUOTA,
+    };
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == ERROR_NOT_ENOUGH_MEMORY as i32
+                || code == ERROR_OUTOFMEMORY as i32
+                || code == ERROR_NO_SYSTEM_RESOURCES as i32
+                || code == ERROR_NONPAGED_SYSTEM_RESOURCES as i32
+                || code == ERROR_PAGED_SYSTEM_RESOURCES as i32
+                || code == ERROR_WORKING_SET_QUOTA as i32
+                || code == ERROR_COMMITMENT_LIMIT as i32
+    )
+}
+
+fn note_transient_retry(error: &std::io::Error) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            %error,
+            "dstorage: Windows refused a read for a transient resource error; retrying after backoff (logged once)"
+        );
+    }
+}
+
+/// `DARNER_DSTORAGE_RETRIES` (default 12): how many times a failed destination
+/// write or a transient read error is tried again.
+fn dstorage_retries() -> u32 {
+    static RETRIES: OnceLock<u32> = OnceLock::new();
+    *RETRIES.get_or_init(|| {
+        std::env::var("DARNER_DSTORAGE_RETRIES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12)
+    })
+}
+
+/// The wait before retry number `tries` of a transient read error, or `None`
+/// when the bounded schedule is used up.
+fn retry_wait_ms(tries: u32) -> Option<u64> {
+    let max = dstorage_retries().min(RETRY_WAITS_MS.len() as u32);
+    (tries < max).then(|| RETRY_WAITS_MS[tries as usize])
+}
 
 /// Only the owned Vec branch is eligible for the native bridge. Guest
 /// destinations retain the existing Win32 guarded-memory retry behavior.
@@ -3112,7 +3202,7 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
     // SAFETY: the queued request holds a reference to this file object.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
     let started = std::time::Instant::now();
-    let (mut done, mut tries) = (0, 0);
+    let (mut done, mut tries) = (0usize, 0u32);
     let len = out.slice().len();
     let result = loop {
         if done == len { break Ok(()); }
@@ -3128,10 +3218,18 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
             Ok(n) => { done += n; continue; }
             Err(error) => error,
         };
-        tracing::warn!(%error, offset = request.offset, size = len, done, tries,
-            "dstorage: a read of the file failed");
-        if tries == READ_RETRIES { break Err(from_win32(&error)); }
-        std::thread::sleep(std::time::Duration::from_millis(1 << tries));
+        if !is_transient_resource_error(&error) {
+            tracing::warn!(%error, offset = request.offset, size = len, done, tries,
+                "dstorage: a read of the file failed");
+            break Err(from_win32(&error));
+        }
+        let Some(wait) = retry_wait_ms(tries) else {
+            tracing::warn!(%error, offset = request.offset, size = len, done, tries,
+                "dstorage: a read of the file failed after retries");
+            break Err(from_win32(&error));
+        };
+        note_transient_retry(&error);
+        std::thread::sleep(std::time::Duration::from_millis(wait));
         tries += 1;
         darner_gpu::kernel_will_write(out.slice().as_ptr() as usize + done, len - done);
     };
@@ -3214,10 +3312,7 @@ fn into_pages(
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`DARNER_DSTORAGE_RETRIES`, default 12,
     // about 1.5 s in all).
-    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let retries = *RETRIES.get_or_init(|| {
-        std::env::var("DARNER_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
-    });
+    let retries = dstorage_retries();
     let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
     let mut tries = 0;
     while !written && tries < retries {
@@ -3337,6 +3432,39 @@ mod tests {
         assert_eq!(shared_workers(4), 2);
         assert_eq!(shared_workers(1), 2);
         assert_eq!(shared_workers(64), 8);
+    }
+
+    #[test]
+    fn dstorage_workers_are_capped_by_installed_memory() {
+        assert_eq!(memory_cap(Some(15)), 4);
+        assert_eq!(memory_cap(Some(16)), 4);
+        assert_eq!(memory_cap(Some(17)), 6);
+        assert_eq!(memory_cap(Some(24)), 6);
+        assert_eq!(memory_cap(Some(25)), 12);
+        assert_eq!(memory_cap(Some(32)), 12);
+        assert_eq!(memory_cap(Some(33)), 16);
+        assert_eq!(memory_cap(Some(64)), 16);
+        assert_eq!(memory_cap(Some(128)), 16);
+        assert_eq!(memory_cap(None), 8);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
+        assert_eq!(dstorage_workers_for(None, 8), 8);
+        assert_eq!(dstorage_workers_for(None, 32), 8);
+    }
+
+    #[test]
+    fn transient_resource_errors_back_off_and_recover() {
+        for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
+            assert!(is_transient_resource_error(&std::io::Error::from_raw_os_error(code)));
+        }
+        for code in [2, 5, 38, 1454] {
+            assert!(!is_transient_resource_error(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(RETRY_WAITS_MS.iter().sum::<u64>() < 2000);
+        assert_eq!(retry_wait_ms(0), Some(2));
+        assert_eq!(retry_wait_ms(7), Some(1000));
+        assert_eq!(retry_wait_ms(8), None);
     }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {

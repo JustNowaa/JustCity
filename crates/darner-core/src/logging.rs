@@ -19,8 +19,9 @@
 //! never waited for. `DARNER_LOG_SYNC=1`: written where they are logged,
 //! as before.
 
-use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::borrow::Cow;
+use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -44,6 +45,10 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// start ([`flush`]).
 static QUEUED: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether stderr is an interactive terminal (keep ANSI colours); redirected
+/// stderr such as `play.log.err` strips ANSI escape sequences for clean logs.
+static STDERR_ANSI: AtomicBool = AtomicBool::new(false);
 
 /// Where a line goes.
 #[derive(Clone, Copy)]
@@ -98,6 +103,40 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Queued {
     }
 }
 
+/// Removes ANSI CSI escape sequences (`ESC [ ... final byte`) from a line.
+fn strip_ansi(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if !bytes.contains(&0x1b) {
+        return Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Writes one console line, stripping ANSI colours when stderr is not a terminal.
+fn write_console(console: &mut impl Write, bytes: &[u8], ansi: bool) {
+    if ansi {
+        let _ = console.write_all(bytes);
+    } else {
+        let clean = strip_ansi(bytes);
+        let _ = console.write_all(&clean);
+    }
+}
+
 /// The writing thread: lines in the order they were handed over, to the
 /// console and the file; a note of lines dropped, when there were some.
 fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) {
@@ -105,7 +144,7 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
     while let Ok((to, bytes)) = lines.recv() {
         match to {
             To::Console => {
-                let _ = console.write_all(&bytes);
+                write_console(&mut console, &bytes, STDERR_ANSI.load(Ordering::Relaxed));
             }
             To::File => {
                 if let Some(file) = file.as_mut() {
@@ -165,6 +204,8 @@ pub fn init(default_level: &str) {
     };
     let file = std::env::var_os("DARNER_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
     let sync = std::env::var_os("DARNER_LOG_SYNC").is_some_and(|v| v == "1");
+    let stderr_ansi = std::io::stderr().is_terminal();
+    STDERR_ANSI.store(stderr_ansi, Ordering::Relaxed);
     if !sync {
         let (queue, lines) = std::sync::mpsc::sync_channel::<(To, Vec<u8>)>(QUEUE);
         let has_file = file.is_some();
@@ -183,7 +224,12 @@ pub fn init(default_level: &str) {
             let _ = tracing_subscriber::registry()
                 .with(CAP)
                 .with(filter)
-                .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(Queued { to: To::Console, queue }))
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_target(true)
+                        .with_ansi(stderr_ansi)
+                        .with_writer(Queued { to: To::Console, queue }),
+                )
                 .with(file_layer)
                 .try_init();
             return;
@@ -191,14 +237,14 @@ pub fn init(default_level: &str) {
         // No thread for the lines: written where they are logged after all
         // (the file was handed to the thread that did not start).
         let file = std::env::var_os("DARNER_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
-        init_sync(filter, file);
+        init_sync(filter, file, stderr_ansi);
         return;
     }
-    init_sync(filter, file);
+    init_sync(filter, file, stderr_ansi);
 }
 
 /// Lines written where they are logged (`DARNER_LOG_SYNC=1`), as before.
-fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
+fn init_sync(filter: EnvFilter, file: Option<std::fs::File>, stderr_ansi: bool) {
     let file = file.map(|file| {
         tracing_subscriber::fmt::layer()
             .with_target(true)
@@ -208,7 +254,30 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(stderr_ansi)
+                .with_writer(std::io::stderr),
+        )
         .with(file)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_console_strips_ansi_for_redirected_stderr_and_keeps_it_for_a_terminal() {
+        let line = b"\x1b[2m2026-12-18T12:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m darner: clean log\n";
+        let mut redirected = Vec::new();
+        write_console(&mut redirected, line, false);
+        assert_eq!(redirected, b"2026-12-18T12:00:00Z  INFO darner: clean log\n");
+        assert!(!redirected.contains(&0x1b));
+        let mut tty = Vec::new();
+        write_console(&mut tty, line, true);
+        assert_eq!(tty, line);
+        assert!(matches!(strip_ansi(b"plain\n"), Cow::Borrowed(_)));
+    }
 }
