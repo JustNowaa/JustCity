@@ -312,7 +312,11 @@ impl Front {
             return;
         }
         self.words.push(CLOSE);
-        self.hand_over();
+        if self.here {
+            self.run_here();
+        } else {
+            self.hand_over();
+        }
     }
 }
 
