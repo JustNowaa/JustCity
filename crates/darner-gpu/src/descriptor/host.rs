@@ -13371,10 +13371,9 @@ mod audit_regressions {
             return; // no host GPU
         };
         heap.host.set(Some(host_heap)).ok().unwrap();
-        SHADER_HEAPS
-            .write()
-            .unwrap()
-            .push((start, start + 256, &*heap as *const Heap as usize));
+        SHADER_HEAPS.change(|heaps| {
+            heaps.push((start, start + 256, &*heap as *const Heap as usize));
+        });
         let h = heap.host.get().unwrap().as_ref().unwrap();
         std::thread::scope(|s| {
             // Pause the copy at slot 1 so the observer runs after slot 0 was mirrored.
