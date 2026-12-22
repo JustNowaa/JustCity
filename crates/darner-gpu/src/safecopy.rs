@@ -37,6 +37,7 @@ std::arch::global_asm!(
     // 4 KiB it is as fast as anything (memory bound).
     "cmp rcx, r9",
     "jae 17f",
+    "darner_safe_copy_tail:",
     "cmp rcx, 32",
     "jb 13f",
     "12:",
@@ -79,6 +80,60 @@ std::arch::global_asm!(
     "mov rdi, r11",
     "ret",
     "darner_safe_copy_failed:",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    ".globl darner_safe_copy_avx2_compact",
+    ".globl darner_safe_copy_avx2_at",
+    ".globl darner_safe_copy_avx2_after",
+    ".globl darner_safe_copy_avx2_failed",
+    // rcx destination, rdx source, r8 bytes (at least 256): 256 bytes a pass,
+    // four loads then four stores twice, with signed-byte displacements from
+    // the middle of the block and no prefetch branch. The 0..255-byte tail is
+    // the small copy's SSE2/byte tail. eax: whether all were copied.
+    "darner_safe_copy_avx2_compact:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "cmp rcx, 256",
+    "jb darner_safe_copy_tail",
+    "darner_safe_copy_avx2_at:",
+    "sub rcx, 256",
+    "lea rsi, [rsi + 128]",
+    "lea rdi, [rdi + 128]",
+    ".p2align 4",
+    "9:",
+    "vmovdqu ymm0, ymmword ptr [rsi - 128]",
+    "vmovdqu ymm1, ymmword ptr [rsi - 96]",
+    "vmovdqu ymm2, ymmword ptr [rsi - 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi - 32]",
+    "vmovdqu ymmword ptr [rdi - 128], ymm0",
+    "vmovdqu ymmword ptr [rdi - 96], ymm1",
+    "vmovdqu ymmword ptr [rdi - 64], ymm2",
+    "vmovdqu ymmword ptr [rdi - 32], ymm3",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "vmovdqu ymmword ptr [rdi + 64], ymm2",
+    "vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 256",
+    "add rdi, 256",
+    "sub rcx, 256",
+    "jae 9b",
+    "add rsi, -128",
+    "add rdi, -128",
+    "add rcx, 256",
+    "vzeroupper",
+    "darner_safe_copy_avx2_after:",
+    "jmp darner_safe_copy_tail",
+    "darner_safe_copy_avx2_failed:",
+    "vzeroupper",
     "xor eax, eax",
     "mov rsi, r10",
     "mov rdi, r11",
@@ -222,6 +277,10 @@ unsafe extern "system" {
     fn darner_safe_copy_at();
     fn darner_safe_copy_after();
     fn darner_safe_copy_failed();
+    fn darner_safe_copy_avx2_compact(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn darner_safe_copy_avx2_at();
+    fn darner_safe_copy_avx2_after();
+    fn darner_safe_copy_avx2_failed();
     fn darner_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn darner_safe_put_at();
     fn darner_safe_put_after();
@@ -432,6 +491,18 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether long copies use the compact AVX2 loop (`DARNER_SAFECOPY_COMPACT=1`,
+/// off by default): 256 bytes a pass with signed-byte displacements from the
+/// middle of the block and no prefetch branch, the same fault contract as
+/// `rep movsb`.
+fn compact_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("DARNER_SAFECOPY_COMPACT").is_some_and(|v| v == "1")
+            && std::arch::is_x86_feature_detected!("avx2")
+    })
+}
+
 /// Copies `len` bytes. False if a page of the source cannot be read or one
 /// of the destination cannot be written; then some of the bytes may have
 /// been copied.
@@ -440,6 +511,11 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if compact_copy() && len >= small_copy().max(256) {
+        // SAFETY: a fault on either side leaves through the failing exit
+        // ([`failing_exit`]); the rest is the caller's.
+        return unsafe { darner_safe_copy_avx2_compact(dst, src, len) != 0 };
+    }
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { darner_safe_copy(dst, src, len, small_copy()) != 0 }
@@ -459,6 +535,10 @@ fn small_copy() -> usize {
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
+    let (from, to) = (darner_safe_copy_avx2_at as *const () as usize, darner_safe_copy_avx2_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(darner_safe_copy_avx2_failed as *const () as usize);
+    }
     let (from, to) = (darner_safe_copy_at as *const () as usize, darner_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(darner_safe_copy_failed as *const () as usize);
@@ -879,5 +959,66 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn compact_avx2_parallel_copies_preserve_every_tail_and_guard_byte() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        assert!(on());
+        let src: Vec<u8> = (0..(128 << 10)).map(|i| (i ^ (i >> 7) ^ (i >> 14)) as u8).collect();
+        std::thread::scope(|scope| {
+            for worker in 0..6 {
+                let src = &src;
+                scope.spawn(move || {
+                    let mut dst = vec![0xcc; src.len()];
+                    for len in (256..=1536).chain(65535..=65792) {
+                        let from = (worker * 11 + len) % 64;
+                        let to = 1 + (worker * 13 + len * 3) % 64;
+                        let dst = &mut dst[..len + 128];
+                        dst.fill(0xcc);
+                        // SAFETY: disjoint live ranges, len >= 256, AVX2 and VEH installed.
+                        let result = unsafe {
+                            darner_safe_copy_avx2_compact(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len)
+                        };
+                        assert_eq!(result, 1);
+                        assert_eq!(&dst[to..to + len], &src[from..from + len]);
+                        assert!(dst[..to].iter().chain(&dst[to + len..]).all(|&b| b == 0xcc));
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn compact_avx2_faults_leave_through_the_failing_exit() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        assert!(on());
+        let (a, b) = (Pages::new(3 << 12), Pages::new(3 << 12));
+        a.fill();
+        let mut old = 0;
+        // SAFETY: pages of our allocations.
+        unsafe {
+            assert_eq!(darner_safe_copy_avx2_compact(b.0, a.0, 8192), 1);
+            let (to, from) = (std::slice::from_raw_parts(b.0, 8192), std::slice::from_raw_parts(a.0, 8192));
+            assert_eq!(to, from);
+            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            // A fault in the compact body (second 256-byte block) and in the tail.
+            assert_eq!(darner_safe_copy_avx2_compact(b.0, a.0, 8192), 0);
+            assert_eq!(darner_safe_copy_avx2_compact(b.0, a.0.add(4096 - 300), 600), 0);
+            assert_eq!(darner_safe_copy_avx2_compact(b.0, a.0.add(4096 - 40), 40), 1);
+            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+            // A fault in the compact loop maps to the AVX2 failing exit.
+            let at = darner_safe_copy_avx2_at as *const () as usize;
+            let end = darner_safe_copy_avx2_after as *const () as usize;
+            assert_eq!(failing_exit(at), Some(darner_safe_copy_avx2_failed as *const () as usize));
+            assert_eq!(failing_exit(end - 1), Some(darner_safe_copy_avx2_failed as *const () as usize));
+            assert_eq!(failing_exit(end), None);
+        }
     }
 }
