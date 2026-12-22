@@ -10,6 +10,10 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
+#[cfg(windows)]
+#[path = "clwb_hook.rs"]
+mod clwb_hook;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -787,6 +791,13 @@ pub fn run(
                 darner_hle::heap_hooks::refused(&why);
             }
         }
+    }
+    // The title's cache write-back loop (DARNER_SKIP_TITLE_CLWB, on unless 0):
+    // skipped for ranges the heap feed follows, run as the title wrote it
+    // otherwise.
+    #[cfg(windows)]
+    if execute {
+        clwb_hook::install(image.base(), build);
     }
     // The frame rate. DARNER_FRAME_INTERVAL_MS, or else
     // DARNER_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
