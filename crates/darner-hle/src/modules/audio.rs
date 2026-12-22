@@ -517,6 +517,52 @@ struct Trace {
     ended_ms: Option<u128>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PumpWait {
+    Idle,
+    Active { sleep_ms: u64 },
+}
+
+impl PumpWait {
+    fn poll_at_most(&mut self, wait: PumpWait) {
+        *self = match (*self, wait) {
+            (Self::Idle, other) => other,
+            (Self::Active { sleep_ms: prior }, Self::Idle) => Self::Active { sleep_ms: prior },
+            (Self::Active { sleep_ms: prior }, Self::Active { sleep_ms }) => {
+                Self::Active { sleep_ms: prior.min(sleep_ms) }
+            }
+        };
+    }
+}
+
+/// How long the decoder may sleep before the title is likely to need more
+/// output: the lead already queued in the ring, mapped to 1, 2, 4 or 8 ms.
+/// Queued PCM still needs a producer turn when the mixer cannot take the
+/// voice lock.
+fn ring_wait_ms(context: Context) -> u64 {
+    let word0 = context.get(0);
+    let word1 = context.get(1);
+    let size = (word0 >> 22) & 31;
+    if size == 0 {
+        return 2;
+    }
+    let write = (word0 >> 27) % size;
+    let read = (context.get(9) & 31) % size;
+    let ready = if write == read && word1 >> 31 == 0 {
+        size
+    } else {
+        (write + size - read) % size
+    };
+    let lead_ms = u64::from(ready) * SAMPLES_PER_BLOCK as u64 * 1000
+        / (u64::from(rate(context)) * context.channels() as u64);
+    match lead_ms {
+        0..=3 => 1,
+        4..=15 => 2,
+        16..=19 => 4,
+        _ => 8,
+    }
+}
+
 struct Xma {
     /// Host address of the context array.
     array: usize,
@@ -664,15 +710,17 @@ impl Xma {
         wake_decoder();
     }
 
-    /// Fills every enabled context's output as far as it has room.
-    fn pump(&self) {
+    /// Fills every enabled context's output as far as it has room, and says
+    /// how long the decoder may sleep before the next pass.
+    fn pump(&self) -> PumpWait {
         let start = Instant::now();
         let mut active = 0;
+        let mut wait = PumpWait::Idle;
         for index in 0..self.voices.len() as u32 {
             if let (Some(context), Some(voice)) =
                 (self.context(index), &mut *lock(&self.voices[index as usize]))
             {
-                pump(context, voice);
+                wait.poll_at_most(pump(context, voice));
                 active += 1;
             }
         }
@@ -680,33 +728,45 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        wait
     }
 }
 
-fn pump(context: Context, voice: &mut Voice) {
+fn pump(context: Context, voice: &mut Voice) -> PumpWait {
     let size = context.field(0, 22, 5);
     if size == 0 {
-        return;
+        return PumpWait::Active { sleep_ms: 2 };
     }
     while context.field(1, 31, 1) == 1 {
         // A skipped frame or an input boundary can advance the decoder without
         // producing samples. Publish only complete blocks, except the final
         // padded tail. Limit empty steps so a broken looping voice cannot hold
         // its lock or stall other voices for the whole decoding pass.
+        let mut steps = 0;
         for _ in 0..8 {
             if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
                 break;
             }
+            steps += 1;
         }
         if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
-            return;
+            // Drained with invalid input: the title can refill guest memory
+            // without an XMA command, so poll at 8 ms. Eight empty steps with
+            // work left: come back at 1 ms.
+            if voice.ended && voice.pcm.is_empty() && context.field(0, 20, 2) == 0 {
+                return PumpWait::Active { sleep_ms: 8 };
+            }
+            if steps >= 8 {
+                return PumpWait::Active { sleep_ms: 1 };
+            }
+            return PumpWait::Active { sleep_ms: ring_wait_ms(context) };
         }
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
         let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
-            return;
+            return PumpWait::Active { sleep_ms: ring_wait_ms(context) };
         };
         for pair in out.as_chunks_mut::<2>().0 {
             let sample = voice.pcm.pop_front().unwrap_or(0);
@@ -725,6 +785,7 @@ fn pump(context: Context, voice: &mut Voice) {
             context.set_field(1, 31, 1, 0);
         }
     }
+    PumpWait::Active { sleep_ms: ring_wait_ms(context) }
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -926,6 +987,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("darner XMA decoder".into())
                 .spawn(move || {
+                    crate::runtime::disable_thread_power_throttling();
+                    crate::runtime::keep_audio_on_fast_cores("darner XMA decoder");
                     #[cfg(windows)]
                     if priority != 0 {
                         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -935,9 +998,13 @@ fn wake_decoder() {
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        let wait = xma().pump();
+                        match wait {
+                            PumpWait::Idle => std::thread::park(),
+                            PumpWait::Active { sleep_ms } => {
+                                std::thread::park_timeout(std::time::Duration::from_millis(sleep_ms));
+                            }
+                        }
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
@@ -1794,6 +1861,67 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn xma_adaptive_wait_uses_the_lowest_published_lead() {
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 16 << 22);
+        context.set(1, 3 << 27);
+        assert_eq!(ring_wait_ms(context), 8); // Full mono ring.
+        context.set(1, (1 << 31) | (3 << 27));
+        assert_eq!(ring_wait_ms(context), 1); // Empty with equal cursors.
+        context.set(0, (7 << 27) | (16 << 22));
+        assert_eq!(ring_wait_ms(context), 4);
+        context.set(1, (1 << 31) | (1 << 29) | (3 << 27));
+        assert_eq!(ring_wait_ms(context), 2); // Same blocks, stereo.
+        let mut wait = PumpWait::Idle;
+        wait.poll_at_most(PumpWait::Active { sleep_ms: 8 });
+        wait.poll_at_most(PumpWait::Active { sleep_ms: 1 });
+        wait.poll_at_most(PumpWait::Active { sleep_ms: 4 });
+        assert_eq!(wait, PumpWait::Active { sleep_ms: 1 });
+    }
+
+    #[test]
+    fn xma_pump_returns_idle_without_voices_and_polls_drained_contexts() {
+        assert_eq!(Xma::EMPTY.pump(), PumpWait::Idle);
+        let voice = |ended: bool| Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // A ring of four blocks, writable, 48 kHz mono, input invalid: a
+        // drained voice polls guest memory at 8 ms.
+        context.set(0, 4 << 22);
+        context.set(1, (1 << 31) | (3 << 27));
+        let drained = Xma {
+            array: words.as_mut_ptr() as usize,
+            voices: vec![Mutex::new(Some(voice(true)))],
+        };
+        assert_eq!(drained.pump(), PumpWait::Active { sleep_ms: 8 });
+        // A full 16-block ring with a voice still enabled sleeps 8 ms too.
+        context.set(0, 16 << 22);
+        context.set(1, 3 << 27);
+        let full = Xma {
+            array: words.as_mut_ptr() as usize,
+            voices: vec![Mutex::new(Some(voice(false)))],
+        };
+        assert_eq!(full.pump(), PumpWait::Active { sleep_ms: 8 });
     }
 }
 

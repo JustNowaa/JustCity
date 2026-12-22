@@ -34,6 +34,22 @@ fn convolve_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_DSP_CONVOLVE").is_none_or(|v| v != "0"))
 }
 
+/// Whether silent convolution blocks skip the FFT/MAC/IFFT once the
+/// response has decayed (`DARNER_DSP_SILENCE_SKIP`, on unless `0`, `off`,
+/// `false` or `no`).
+fn silence_skip_setting(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn silence_skip_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = silence_skip_setting(std::env::var("DARNER_DSP_SILENCE_SKIP").ok().as_deref());
+        tracing::info!(silence_skip = on, "DSP convolution silence skip (DARNER_DSP_SILENCE_SKIP)");
+        on
+    })
+}
+
 /// What the computed convolutions are scaled by: `DARNER_DSP_GAIN`, else 2.
 /// The hardware's own scaling is not known. With the textbook 1/2048 of the
 /// inverse FFT, TVs and phone calls sounded quiet next to the rest of the
@@ -193,7 +209,7 @@ pub extern "system" fn XDspActivate(
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
     let convolver = if convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
         // SAFETY: the title's description says the impulse response holds this many floats.
-        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
+        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) }, silence_skip_on())
     } else {
         None
     };
@@ -662,6 +678,16 @@ mod tests {
         });
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn silence_skip_is_on_unless_switched_off() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("fast")] {
+            assert!(silence_skip_setting(on), "{on:?}");
+        }
+        for off in ["0", "off", " OFF ", "false", "No"] {
+            assert!(!silence_skip_setting(Some(off)), "{off:?}");
+        }
     }
 
     #[test]

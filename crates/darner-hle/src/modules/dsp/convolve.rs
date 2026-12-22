@@ -130,11 +130,14 @@ pub(super) struct Convolver {
     /// Input blocks in a row that were silent: once the ring holds only
     /// silence, the output is silence without any arithmetic.
     quiet: usize,
+    /// Whether silent blocks may skip the FFT/MAC/IFFT once the response has
+    /// decayed (`DARNER_DSP_SILENCE_SKIP`).
+    silence_skip: bool,
 }
 
 impl Convolver {
     /// `None` when the response is not in the layout described above.
-    pub(super) fn new(ir: &[f32]) -> Option<Self> {
+    pub(super) fn new(ir: &[f32], silence_skip: bool) -> Option<Self> {
         if ir.is_empty() || !ir.len().is_multiple_of(N) {
             return None;
         }
@@ -166,6 +169,7 @@ impl Convolver {
             x_im: vec![0f32; parts * B],
             head: 0,
             quiet: usize::MAX,
+            silence_skip,
         })
     }
 
@@ -175,7 +179,7 @@ impl Convolver {
     }
 
     fn process_with(&mut self, input: &[f32], output: &mut [f32], gain: f32, kernels: FloatKernels) {
-        let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
+        let silent = self.silence_skip && input.iter().all(|&v| v == 0.0 || !v.is_finite());
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         self.head = (self.head + 1) % self.parts;
         let slot = self.head * B;
@@ -252,7 +256,7 @@ mod tests {
     #[test]
     fn matches_a_direct_convolution_across_blocks() {
         let ir: Vec<f32> = (0..2500).map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 900.0).exp()).collect();
-        let mut c = Convolver::new(&layout(&ir)).unwrap();
+        let mut c = Convolver::new(&layout(&ir), true).unwrap();
         let input: Vec<f32> = (0..B * 5).map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0).collect();
         let mut got = vec![0f32; B * 5];
         for (i, o) in input.chunks(B).zip(got.chunks_mut(B)) {
@@ -279,7 +283,7 @@ mod tests {
         }
         // The convolution over several blocks, silence and non-finite input included.
         let ir: Vec<f32> = (0..3100).map(|i| ((i * 53 % 89) as f32 - 44.0) / 300.0).collect();
-        let (mut a, mut b) = (Convolver::new(&layout(&ir)).unwrap(), Convolver::new(&layout(&ir)).unwrap());
+        let (mut a, mut b) = (Convolver::new(&layout(&ir), true).unwrap(), Convolver::new(&layout(&ir), true).unwrap());
         for block in 0..8 {
             let input: Vec<f32> = (0..B)
                 .map(|i| match block {
@@ -297,12 +301,31 @@ mod tests {
 
     #[test]
     fn a_silent_ring_gives_silence() {
-        let mut c = Convolver::new(&layout(&[1.0, 0.5])).unwrap();
+        let mut c = Convolver::new(&layout(&[1.0, 0.5]), true).unwrap();
         let mut out = vec![1f32; B];
         for _ in 0..4 {
             c.process(&[0.0; B], &mut out, 1.0);
         }
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn silence_skip_matches_the_full_path_and_never_clicks() {
+        let ir: Vec<f32> = (0..3100).map(|i| ((i * 53 % 89) as f32 - 44.0) / 300.0).collect();
+        let layout = layout(&ir);
+        let (mut skipped, mut full) = (Convolver::new(&layout, true).unwrap(), Convolver::new(&layout, false).unwrap());
+        for block in 0..12 {
+            let input: Vec<f32> = match block {
+                0 | 1 => (0..B).map(|i| ((i * 31 + block * 7) % 61) as f32 / 30.0 - 1.0).collect(),
+                _ => vec![0.0; B],
+            };
+            let (mut a, mut b) = (vec![0f32; B], vec![0f32; B]);
+            skipped.process(&input, &mut a, 0.75);
+            full.process(&input, &mut b, 0.75);
+            assert!(a.iter().zip(&b).all(|(x, y)| x == y), "block {block}");
+        }
+        assert!(skipped.quiet >= skipped.parts, "the silent tail took the shortcut");
+        assert_eq!(full.quiet, 0, "the kill-switch runs the full path");
     }
 
     /// One block's time, scalar kernels against vector ones, for responses
@@ -325,7 +348,7 @@ mod tests {
         for samples in [B / 2, 45 * B, 186 * B] {
             let ir: Vec<f32> = (0..samples).map(|_| noise() * 0.01).collect();
             let time = |kernels: FloatKernels| {
-                let mut c = Convolver::new(&layout(&ir)).unwrap();
+                let mut c = Convolver::new(&layout(&ir), true).unwrap();
                 let mut out = vec![0f32; B];
                 let mut rounds: Vec<f64> = (0..15)
                     .map(|_| {

@@ -3232,8 +3232,11 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
         // `DARNER_REFLEX`: the next frame begins when the driver says, so that what the title
         // reads of the pad and the mouse is as new as it can be when the frame is shown.
+        // Not while DLSS Frame Generation owns the presentation: its GPU-side pacing already
+        // delays the frame's completion, and sleeping against it stalls the next frame.
         if reflex_asked() != 0
             && calls.reflex_on
+            && !calls.framegen_on
             && let Some(sleep) = functions.reflex_sleep
         {
             let asked = std::time::Instant::now();

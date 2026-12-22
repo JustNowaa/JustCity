@@ -2455,6 +2455,24 @@ impl Physical {
     }
 }
 
+// Views do not overlap, so only the last start below the exclusive end
+// can reach into a clear from the left. Keep uncertain ranges on the usual path.
+fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    physical.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0 && at.is_multiple_of(PAGE) && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -2482,6 +2500,14 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         && let Some(pages) = &pages
     {
         arrange(base, pages);
+    }
+    // Clearing pages that show nothing already: no view to take away, so no
+    // remapping gap and no unmap.
+    if pages.is_none() {
+        let physical = physical();
+        if empty_clear(&physical, base, n) {
+            return address;
+        }
     }
     let mut costed = Costed::begin(Some(n));
     let _called = darner_gpu::timeline::span("the title's XMemMapPhysicalPages");
@@ -5342,6 +5368,43 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn empty_clears_exclude_adjacent_views_but_never_skip_an_intersection() {
+        let dir = tempfile::tempdir().unwrap();
+        let section = Arc::new(Section::new(PAGE, 1, Some(dir.path())).unwrap());
+        let slice = || Slice {
+            section: section.clone(),
+            index: 0,
+        };
+        let mut table = Physical::default();
+        table.views.insert(3 * PAGE, (3 * PAGE, slice()));
+        table.views.insert(9 * PAGE, (PAGE, slice()));
+        for base in 1..=12 {
+            for count in 0..=10 {
+                let overlaps = (base..base + count).any(|p| (3..6).contains(&p) || p == 9);
+                assert_eq!(empty_clear(&table, base * PAGE, count), !overlaps, "{base} {count}");
+            }
+        }
+        assert!(empty_clear(&table, usize::MAX, 0));
+        assert!(!empty_clear(&table, PAGE, usize::MAX / PAGE + 1));
+        let last = usize::MAX - (PAGE - 1);
+        assert!(!empty_clear(&table, last, 1));
+        assert!(!empty_clear(&table, PAGE + 1, 1));
+        assert!(!empty_clear(&table, 0, 1));
+        for size in [0, PAGE - 1, last] {
+            table.views.insert(12 * PAGE, (size, slice()));
+            assert!(!empty_clear(&table, 14 * PAGE, 1));
+        }
+    }
+
+    #[test]
+    fn repeated_empty_clears_succeed_without_views() {
+        let at = |page: usize| (page * PAGE) as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(at(12), 0, std::ptr::null()), at(12));
+        assert_eq!(XMemMapPhysicalPages(at(12), 2, std::ptr::null()), at(12));
+        assert_eq!(XMemMapPhysicalPages(at(12), 2, std::ptr::null()), at(12));
     }
 
     #[test]
